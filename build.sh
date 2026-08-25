@@ -28,6 +28,8 @@ cp "$BIN"                       "$APP/Contents/MacOS/mdv"
 cp mdv/Info.plist               "$APP/Contents/Info.plist"
 cp mdv/AppIcon.icns             "$APP/Contents/Resources/AppIcon.icns"
 cp mdv/Fonts/*.otf              "$APP/Contents/Resources/"
+cp mdv/Fonts/*.ttf              "$APP/Contents/Resources/"
+cp mdv/Fonts/*.txt              "$APP/Contents/Resources/"
 cp mdv/Grammars/*-highlights.scm "$APP/Contents/Resources/"
 
 # Bundle the CLI helper so the app can install /usr/local/bin/mdv pointing

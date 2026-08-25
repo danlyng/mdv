@@ -453,13 +453,21 @@ private struct MermaidFallbackView: View {
     let source: String
     let theme: MDVTheme
 
+    private var sourceFont: Font {
+        let size = max(theme.baseFontSize * 0.82, 11)
+        if let fontName = theme.codeFontName {
+            return .custom(fontName, size: size)
+        }
+        return .system(size: size, design: .monospaced)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Mermaid diagram could not be rendered")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(theme.secondaryText)
             Text(source)
-                .font(.system(size: max(theme.baseFontSize * 0.82, 11), design: .monospaced))
+                .font(sourceFont)
                 .foregroundStyle(theme.text)
                 .textSelection(.enabled)
         }

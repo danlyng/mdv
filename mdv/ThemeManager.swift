@@ -35,6 +35,10 @@ struct MDVTheme: Identifiable, Hashable {
 
     /// Font family for body text, headings, blockquote, etc.
     var bodyFontFamily: FontProperties.Family = .system()
+    /// Optional dedicated font for inline and fenced code. `nil` keeps the
+    /// system monospaced face; accessibility-oriented themes can pair their
+    /// prose face with a purpose-designed mono family.
+    var codeFontName: String? = nil
     /// Default body size. SF Pro at 16pt is the macOS body baseline; reading
     /// themes that bundle a custom face often bump this (Sevilla → 17 to match
     /// Alegreya's x-height; Charcoal → 16.5 for half-pt SF Pro crispness).
@@ -427,6 +431,7 @@ extension MDVTheme {
         let strong = self.strong
 
         let family = self.bodyFontFamily
+        let codeFontName = self.codeFontName
         let bodySize = self.baseFontSize * scale
         let lineEm = self.paragraphLineSpacingEm
         let h1 = self.h1SizeEm
@@ -452,7 +457,11 @@ extension MDVTheme {
                 FontSize(bodySize)
             }
             .code {
-                FontFamilyVariant(.monospaced)
+                if let codeFontName {
+                    FontFamily(.custom(codeFontName))
+                } else {
+                    FontFamilyVariant(.monospaced)
+                }
                 FontSize(.em(0.90))                     // up from 0.85 — inline code at body × 0.85 reads small next to a serif body and at our usual sans body sizes
                 BackgroundColor(sbg)
             }
@@ -634,6 +643,32 @@ extension MDVTheme {
         sidebarTintOpacity: 0.0,
         accent: Color(rgba: 0x1D6FE0FF),              // = link — High Contrast leans into system-blue territory
         codePalette: .githubLightDefault              // GitHub Light syntax: blue keywords, deep-blue strings, grey italic comments
+    )
+
+    /// High Contrast's exact palette, measure, scale, and rhythm, using the
+    /// variable Atkinson Hyperlegible Next family for document text and its
+    /// matching Mono family for inline and fenced code.
+    static let legible = MDVTheme(
+        id: "legible",
+        name: "Legible",
+        isDark: false,
+        background: Color(rgba: 0xFFFFFFFF),
+        secondaryBackground: Color(rgba: 0xF3F4F6FF),
+        text: Color(rgba: 0x0A0A0AFF),
+        secondaryText: Color(rgba: 0x4B5563FF),
+        tertiaryText: Color(rgba: 0x6B7280FF),
+        heading: Color(rgba: 0x000000FF),
+        link: Color(rgba: 0x1D6FE0FF),
+        strong: Color(rgba: 0x0A0A0AFF),
+        border: Color(rgba: 0xE5E7EBFF),
+        divider: Color(rgba: 0xD1D5DBFF),
+        blockquoteBar: Color(rgba: 0xD1D5DBFF),
+        sidebarTint: Color(rgba: 0xFFFFFFFF),
+        sidebarTintOpacity: 0.0,
+        bodyFontFamily: .custom(FontRegistration.legibleBodyFontName),
+        codeFontName: FontRegistration.legibleMonoFontName,
+        accent: Color(rgba: 0x1D6FE0FF),
+        codePalette: .githubLightDefault
     )
 
     /// "GitHub README, dark, all business" — compact, neutral, high density.
@@ -934,6 +969,7 @@ extension MDVTheme {
 
     static let all: [MDVTheme] = [
         .highContrast,
+        .legible,
         .sevilla,
         .charcoal,
         .solariumDaylight,

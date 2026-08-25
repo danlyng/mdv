@@ -102,9 +102,9 @@ final class CodeRenderer {
 
         let result: AttributedString
         if let lang {
-            result = highlight(code: code, language: lang, palette: palette, fontSize: fontSize)
+            result = highlight(code: code, language: lang, theme: theme, palette: palette, fontSize: fontSize)
         } else {
-            result = plainAttributedString(code: code, palette: palette, fontSize: fontSize)
+            result = plainAttributedString(code: code, theme: theme, palette: palette, fontSize: fontSize)
         }
 
         lock.lock()
@@ -156,8 +156,13 @@ final class CodeRenderer {
 
     // MARK: - Rendering
 
-    private func plainAttributedString(code: String, palette: CodePalette, fontSize: CGFloat) -> AttributedString {
-        let mono = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+    private func plainAttributedString(
+        code: String,
+        theme: MDVTheme,
+        palette: CodePalette,
+        fontSize: CGFloat
+    ) -> AttributedString {
+        let mono = codeFont(for: theme, size: fontSize)
         let nsAttr = NSMutableAttributedString(string: code)
         let full = NSRange(location: 0, length: nsAttr.length)
         nsAttr.addAttribute(.font, value: mono, range: full)
@@ -168,10 +173,11 @@ final class CodeRenderer {
     private func highlight(
         code: String,
         language: SupportedLanguage,
+        theme: MDVTheme,
         palette: CodePalette,
         fontSize: CGFloat
     ) -> AttributedString {
-        let mono = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let mono = codeFont(for: theme, size: fontSize)
         let plainColor = NSColor(palette.plain)
 
         let nsAttr = NSMutableAttributedString(string: code)
@@ -208,6 +214,15 @@ final class CodeRenderer {
         }
 
         return AttributedString(nsAttr)
+    }
+
+    private func codeFont(for theme: MDVTheme, size: CGFloat) -> NSFont {
+        guard let fontName = theme.codeFontName else {
+            return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        }
+
+        return NSFont(name: fontName, size: size)
+            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
     private func byteRangeToNSRange(_ byteRange: Range<Int>, in source: String) -> NSRange? {
@@ -271,6 +286,13 @@ struct CodeBlockChrome: View {
 
     private var palette: CodePalette { theme.resolvedCodePalette }
 
+    private var languageLabelFont: Font {
+        if let fontName = theme.codeFontName {
+            return .custom(fontName, size: 10.5).weight(.medium)
+        }
+        return .system(size: 10.5, weight: .medium, design: .monospaced)
+    }
+
     private var displayLanguage: String {
         guard let raw = configuration.language?.trimmingCharacters(in: .whitespaces).lowercased(),
               !raw.isEmpty else { return "" }
@@ -324,7 +346,7 @@ struct CodeBlockChrome: View {
     private var chromeRow: some View {
         HStack(spacing: 0) {
             Text(displayLanguage)
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .font(languageLabelFont)
                 .foregroundColor(theme.tertiaryText)
                 .opacity(displayLanguage.isEmpty ? 0 : 0.85)
                 .padding(.leading, 14)

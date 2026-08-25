@@ -1,0 +1,12 @@
+Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono
+
+Copyright © 2020, 2024 Braille Institute of America, Inc., a 501(c)(3)
+Charitable Organization.
+
+License statement embedded in the distributed variable font files:
+
+Braille Institute of America, Inc. provides Atkinson Hyperlegible for use,
+without derivatives or alteration, to the public free of charge for all
+non-commercial and commercial work. No attribution required.
+
+https://www.brailleinstitute.org/freefont/
