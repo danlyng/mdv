@@ -3,8 +3,7 @@
 
 ## Mdv: a macOS native Markdown viewer.
 
-I built this in about 30 minutes of aggregate effort over the course
-of an evening while yelling at people about zoning reform. 
+Fork of `mdv` that fixes performance issues caused by unnecessary blocking of the main thread and view invalidation.
 
 ## Features
 
