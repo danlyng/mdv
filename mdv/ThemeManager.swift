@@ -33,8 +33,7 @@ struct MDVTheme: Identifiable, Hashable {
 
     // MARK: Typography
 
-    /// Font family for body text, headings, blockquote, etc. Code blocks
-    /// always use the system monospace regardless of this setting.
+    /// Font family for body text, headings, blockquote, etc.
     var bodyFontFamily: FontProperties.Family = .system()
     /// Default body size. SF Pro at 16pt is the macOS body baseline; reading
     /// themes that bundle a custom face often bump this (Sevilla → 17 to match
@@ -975,13 +974,13 @@ final class ThemeManager: ObservableObject {
 
     /// What the user picked — may be `systemID`. Use this for menu
     /// checkmarks; use `current` for actual rendering.
-    @Published private(set) var selectedID: String = MDVTheme.default.id
-    @Published var current: MDVTheme = .default
+    private(set) var selectedID: String = MDVTheme.default.id
+    private(set) var current: MDVTheme = .default
 
     /// Persistent zoom multiplier applied on top of the active theme's
     /// `baseFontSize`. 1.0 = theme default. Stepped via `zoomIn` /
     /// `zoomOut` / `resetZoom`; clamped to `[fontScaleMin, fontScaleMax]`.
-    @Published var fontScale: Double = 1.0
+    private(set) var fontScale: Double = 1.0
 
     /// Zoom step (10%) and floor/ceiling. The floor stops a font from
     /// becoming illegibly small; the ceiling avoids body type that
@@ -991,6 +990,11 @@ final class ThemeManager: ObservableObject {
     static let fontScaleMax  = 2.50
 
     private var appearanceObservation: NSKeyValueObservation?
+    private struct MarkdownThemeCacheKey: Hashable {
+        let themeID: String
+        let scaleTenths: Int
+    }
+    private var markdownThemeCache: [MarkdownThemeCacheKey: Theme] = [:]
 
     init() {
         self.selectedID = storedID
@@ -1019,14 +1023,30 @@ final class ThemeManager: ObservableObject {
     }
 
     func setSelection(_ id: String) {
+        let resolved = Self.resolve(id: id)
+        guard id != selectedID || resolved != current else { return }
+        objectWillChange.send()
         selectedID = id
         storedID = id
-        current = Self.resolve(id: id)
+        current = resolved
     }
 
     func zoomIn()    { setFontScale(fontScale + Self.fontScaleStep) }
     func zoomOut()   { setFontScale(fontScale - Self.fontScaleStep) }
     func resetZoom() { setFontScale(1.0) }
+
+    /// Theme construction installs a substantial tree of MarkdownUI style
+    /// closures. Reuse that immutable value across unrelated view updates.
+    func resolvedMarkdownTheme() -> Theme {
+        let key = MarkdownThemeCacheKey(
+            themeID: current.id,
+            scaleTenths: Int((fontScale * 10).rounded())
+        )
+        if let cached = markdownThemeCache[key] { return cached }
+        let built = current.markdownTheme(scale: fontScale)
+        markdownThemeCache[key] = built
+        return built
+    }
 
     private func setFontScale(_ s: Double) {
         let clamped = Self.clampScale(s)
@@ -1034,6 +1054,7 @@ final class ThemeManager: ObservableObject {
         // (1.0 + 0.1 + 0.1 ≠ 1.2 exactly otherwise).
         let snapped = (clamped * 10).rounded() / 10
         guard snapped != fontScale else { return }
+        objectWillChange.send()
         fontScale = snapped
         storedFontScale = snapped
     }
@@ -1045,7 +1066,10 @@ final class ThemeManager: ObservableObject {
     private func systemAppearanceChanged() {
         guard selectedID == Self.systemID else { return }
         let resolved = Self.resolve(id: Self.systemID)
-        if resolved.id != current.id { current = resolved }
+        if resolved.id != current.id {
+            objectWillChange.send()
+            current = resolved
+        }
     }
 
     private static func resolve(id: String) -> MDVTheme {

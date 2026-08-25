@@ -373,7 +373,7 @@ struct MDVMermaidRenderKey: Hashable {
     }
 }
 
-final class MDVMermaidImageCache {
+actor MDVMermaidImageCache {
     static let shared = MDVMermaidImageCache()
 
     private let entries: NSCache<NSString, MDVMermaidImageCacheEntry> = {
@@ -382,25 +382,33 @@ final class MDVMermaidImageCache {
         cache.totalCostLimit = 128 * 1024 * 1024
         return cache
     }()
+    private var inFlight: [NSString: Task<SendableMermaidImage, Never>] = [:]
 
     func image(source: String, theme: MDVTheme, style: MermaidRenderStyle, key: MDVMermaidRenderKey) async -> NSImage? {
         if let cached = entries.object(forKey: key.cacheID) { return cached.image }
-        let rendered = await renderImage(source: source, theme: theme, style: style, scale: key.scale)
-        let entry = MDVMermaidImageCacheEntry(image: rendered)
-        entries.setObject(entry, forKey: key.cacheID, cost: max(rendered?.bitmapCost ?? 1, 1))
-        return rendered
-    }
+        let cacheID = key.cacheID
+        let renderTask: Task<SendableMermaidImage, Never>
+        if let existing = inFlight[cacheID] {
+            renderTask = existing
+        } else {
+            let diagramTheme = style.diagramTheme(for: theme)
+            let scale = key.scale
+            renderTask = Task.detached(priority: .userInitiated) {
+                guard let image = try? MermaidRenderer.renderImage(
+                    source: source,
+                    theme: diagramTheme,
+                    scale: scale
+                ) else { return SendableMermaidImage(image: nil) }
+                return SendableMermaidImage(image: image.flippedVertically())
+            }
+            inFlight[cacheID] = renderTask
+        }
 
-    private func renderImage(source: String, theme: MDVTheme, style: MermaidRenderStyle, scale: CGFloat) async -> NSImage? {
-        let diagramTheme = style.diagramTheme(for: theme)
-        return await Task.detached(priority: .userInitiated) {
-            guard let image = try? MermaidRenderer.renderImage(
-                source: source,
-                theme: diagramTheme,
-                scale: scale
-            ) else { return SendableMermaidImage(image: nil) }
-            return SendableMermaidImage(image: image.flippedVertically())
-        }.value.image
+        let rendered = await renderTask.value.image
+        let entry = MDVMermaidImageCacheEntry(image: rendered)
+        entries.setObject(entry, forKey: cacheID, cost: max(rendered?.bitmapCost ?? 1, 1))
+        inFlight.removeValue(forKey: cacheID)
+        return rendered
     }
 }
 

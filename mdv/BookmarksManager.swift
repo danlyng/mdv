@@ -39,24 +39,27 @@ final class BookmarksManager: ObservableObject {
     }
 
     func reload() {
-        let rows = Database.shared.loadBookmarks()
-        bookmarks = rows.map { row in
-            Bookmark(
-                id: row.id,
-                path: row.path,
-                title: row.title,
-                sortOrder: row.sortOrder,
-                createdAt: row.createdAt,
-                blockIndex: row.blockIndex,
-                blockFingerprint: row.blockFingerprint,
-                fileExists: FileManager.default.fileExists(atPath: row.path)
-            )
+        Database.shared.loadBookmarks { [weak self] rows in
+            self?.bookmarks = rows.map { row in
+                Bookmark(
+                    id: row.id,
+                    path: row.path,
+                    title: row.title,
+                    sortOrder: row.sortOrder,
+                    createdAt: row.createdAt,
+                    blockIndex: row.blockIndex,
+                    blockFingerprint: row.blockFingerprint,
+                    fileExists: FileManager.default.fileExists(atPath: row.path)
+                )
+            }
         }
     }
 
     func refreshFileExistence() {
-        for i in bookmarks.indices {
-            bookmarks[i].fileExists = FileManager.default.fileExists(atPath: bookmarks[i].path)
+        bookmarks = bookmarks.map { bookmark in
+            var updated = bookmark
+            updated.fileExists = FileManager.default.fileExists(atPath: bookmark.path)
+            return updated
         }
     }
 
@@ -93,13 +96,13 @@ final class BookmarksManager: ObservableObject {
 
     func remove(id: Int64) {
         Database.shared.removeBookmark(id: id)
-        bookmarks.removeAll { $0.id == id }
-        renormalizeSortOrders()
+        commitOrder(bookmarks.filter { $0.id != id })
     }
 
     func move(from source: IndexSet, to destination: Int) {
-        bookmarks.move(fromOffsets: source, toOffset: destination)
-        renormalizeSortOrders()
+        var updated = bookmarks
+        updated.move(fromOffsets: source, toOffset: destination)
+        commitOrder(updated)
     }
 
     /// Drag-drop entry point: move a bookmark by id to a target index.
@@ -108,9 +111,10 @@ final class BookmarksManager: ObservableObject {
         guard let from = bookmarks.firstIndex(where: { $0.id == id }) else { return }
         let clamped = max(0, min(destination, bookmarks.count - 1))
         guard from != clamped else { return }
-        let item = bookmarks.remove(at: from)
-        bookmarks.insert(item, at: clamped)
-        renormalizeSortOrders()
+        var updated = bookmarks
+        let item = updated.remove(at: from)
+        updated.insert(item, at: clamped)
+        commitOrder(updated)
     }
 
     /// Move a bookmark to the very end of the list (used when the user drops
@@ -118,9 +122,10 @@ final class BookmarksManager: ObservableObject {
     func moveBookmarkToEnd(id: Int64) {
         guard let from = bookmarks.firstIndex(where: { $0.id == id }) else { return }
         guard from != bookmarks.count - 1 else { return }
-        let item = bookmarks.remove(at: from)
-        bookmarks.append(item)
-        renormalizeSortOrders()
+        var updated = bookmarks
+        let item = updated.remove(at: from)
+        updated.append(item)
+        commitOrder(updated)
     }
 
     func moveBookmarkUp(id: Int64) {
@@ -135,9 +140,10 @@ final class BookmarksManager: ObservableObject {
 
     func moveBookmarkToStart(id: Int64) {
         guard let from = bookmarks.firstIndex(where: { $0.id == id }), from > 0 else { return }
-        let item = bookmarks.remove(at: from)
-        bookmarks.insert(item, at: 0)
-        renormalizeSortOrders()
+        var updated = bookmarks
+        let item = updated.remove(at: from)
+        updated.insert(item, at: 0)
+        commitOrder(updated)
     }
 
     /// 1-based slot number (1…5) if this bookmark is in a hotkey slot, else nil.
@@ -153,11 +159,13 @@ final class BookmarksManager: ObservableObject {
         return bookmarks[i]
     }
 
-    private func renormalizeSortOrders() {
-        for i in bookmarks.indices {
-            bookmarks[i].sortOrder = i
+    private func commitOrder(_ values: [Bookmark]) {
+        var updated = values
+        for i in updated.indices {
+            updated[i].sortOrder = i
         }
-        Database.shared.setBookmarkOrder(idsInOrder: bookmarks.map { $0.id })
+        bookmarks = updated
+        Database.shared.setBookmarkOrder(idsInOrder: updated.map { $0.id })
     }
 }
 

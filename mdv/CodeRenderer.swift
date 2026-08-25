@@ -68,10 +68,18 @@ final class CodeRenderer {
     private struct CacheKey: Hashable {
         let lang: SupportedLanguage?     // nil → unknown / no grammar
         let themeID: String
-        let codeHash: Int
+        let code: String
     }
-    private var cache: [CacheKey: AttributedString] = [:]
+    private struct CacheEntry {
+        let value: AttributedString
+        let cost: Int
+        var lastAccess: UInt64
+    }
+    private var cache: [CacheKey: CacheEntry] = [:]
     private let cacheLimit = 256
+    private let cacheCostLimit = 64 * 1024 * 1024
+    private var cacheCost = 0
+    private var accessClock: UInt64 = 0
 
     /// Render a fenced code block. Always returns *something* — a plain
     /// monospaced AttributedString in theme `plain` color if no grammar
@@ -82,10 +90,13 @@ final class CodeRenderer {
         let fontSize = round(theme.baseFontSize * 0.85 * 100) / 100
 
         lock.lock()
-        let key = CacheKey(lang: lang, themeID: theme.id, codeHash: code.hashValue)
-        if let cached = cache[key] {
+        let key = CacheKey(lang: lang, themeID: theme.id, code: code)
+        accessClock &+= 1
+        if var cached = cache[key] {
+            cached.lastAccess = accessClock
+            cache[key] = cached
             lock.unlock()
-            return cached
+            return cached.value
         }
         lock.unlock()
 
@@ -97,8 +108,21 @@ final class CodeRenderer {
         }
 
         lock.lock()
-        if cache.count >= cacheLimit { cache.removeAll(keepingCapacity: true) }
-        cache[key] = result
+        let estimatedCost = max(code.utf8.count * 6, 1_024)
+        if estimatedCost <= cacheCostLimit {
+            if let replaced = cache.removeValue(forKey: key) {
+                cacheCost -= replaced.cost
+            }
+            while !cache.isEmpty &&
+                    (cache.count >= cacheLimit || cacheCost + estimatedCost > cacheCostLimit) {
+                guard let oldest = cache.min(by: { $0.value.lastAccess < $1.value.lastAccess }) else { break }
+                cacheCost -= oldest.value.cost
+                cache.removeValue(forKey: oldest.key)
+            }
+            accessClock &+= 1
+            cache[key] = CacheEntry(value: result, cost: estimatedCost, lastAccess: accessClock)
+            cacheCost += estimatedCost
+        }
         lock.unlock()
         return result
     }
@@ -106,6 +130,8 @@ final class CodeRenderer {
     // MARK: - Parser/Query plumbing
 
     private func tsLanguage(for lang: SupportedLanguage) -> Language {
+        lock.lock()
+        defer { lock.unlock() }
         if let cached = languages[lang] { return cached }
         let l = Language(language: lang.languagePointer)
         languages[lang] = l
@@ -113,6 +139,8 @@ final class CodeRenderer {
     }
 
     private func tsQuery(for lang: SupportedLanguage, language: Language) -> Query? {
+        lock.lock()
+        defer { lock.unlock() }
         if let cached = queries[lang] { return cached }   // outer Optional means "tried"
         guard let url = Bundle.main.url(forResource: lang.queryResource, withExtension: "scm") else {
             queries[lang] = .some(nil)

@@ -26,19 +26,35 @@ class HistoryManager: ObservableObject {
 
     @discardableResult
     func add(path: String) -> HistoryEntry {
-        // Move to top if already present
-        entries.removeAll { $0.path == path }
-
+        var updated = entries
+        updated.removeAll { $0.path == path }
         let entry = HistoryEntry(id: UUID(), path: path, addedAt: Date())
-        entries.insert(entry, at: 0)
-
-        if entries.count > maxEntries {
-            entries = Array(entries.prefix(maxEntries))
-        }
+        updated.insert(entry, at: 0)
+        entries = Array(updated.prefix(maxEntries))
 
         save()
         Database.shared.indexFile(at: path)
         return entry
+    }
+
+    /// Insert a directory's markdown files as one observable/persistence
+    /// transaction. `pathsInDisplayOrder` is the desired order at the front of
+    /// history (typically README first, then alphabetical siblings).
+    @discardableResult
+    func addBatch(pathsInDisplayOrder paths: [String], primaryPath: String) -> HistoryEntry? {
+        var seen: Set<String> = []
+        let orderedPaths = paths.filter { seen.insert($0).inserted }
+        guard orderedPaths.contains(primaryPath) else { return nil }
+
+        let imported = orderedPaths.map {
+            HistoryEntry(id: UUID(), path: $0, addedAt: Date())
+        }
+        let importedPaths = Set(orderedPaths)
+        let retained = entries.filter { !importedPaths.contains($0.path) }
+        entries = Array((imported + retained).prefix(maxEntries))
+        save()
+        Database.shared.reindex(paths: orderedPaths)
+        return imported.first { $0.path == primaryPath }
     }
 
     func remove(_ entry: HistoryEntry) {

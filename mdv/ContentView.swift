@@ -2,6 +2,177 @@ import SwiftUI
 import MarkdownUI
 import AppKit
 import CoreServices
+import ImageIO
+
+/// Imperative viewport bookkeeping deliberately kept outside SwiftUI's
+/// observation graph. Row appearance and hover are render-driven lifecycle
+/// events; publishing them from the document's parent creates a feedback loop
+/// where laying out rows invalidates the layout that produced those events.
+@MainActor
+private final class DocumentViewportTracker {
+    private(set) var visibleBlocks: Set<Int> = []
+    private(set) var hoveredBlock: Int?
+
+    var topVisibleBlock: Int { visibleBlocks.min() ?? 0 }
+
+    func setVisible(_ index: Int, _ visible: Bool) {
+        if visible {
+            visibleBlocks.insert(index)
+        } else {
+            visibleBlocks.remove(index)
+        }
+    }
+
+    func setHovered(_ index: Int, _ hovered: Bool) {
+        if hovered {
+            hoveredBlock = index
+        } else if hoveredBlock == index {
+            hoveredBlock = nil
+        }
+    }
+
+    func documentChanged(blockCount: Int) {
+        visibleBlocks = visibleBlocks.filter { $0 < blockCount }
+        if let hoveredBlock, hoveredBlock >= blockCount {
+            self.hoveredBlock = nil
+        }
+    }
+}
+
+private enum BlockFindHighlight: Equatable {
+    case none
+    case match
+    case current
+}
+
+@MainActor
+private final class WeakWindowBox {
+    weak var value: NSWindow?
+}
+
+/// Owns one cancelable document read/parse pipeline per window. Work is done
+/// away from the main actor and only the newest generation is allowed to
+/// publish, so rapid navigation or editor save bursts cannot land stale text.
+@MainActor
+private final class DocumentLoadCoordinator {
+    private var generation = 0
+    private var task: Task<Void, Never>?
+
+    func load(path: String, completion: @escaping (ParsedDocument) -> Void) {
+        generation &+= 1
+        let expectedGeneration = generation
+        task?.cancel()
+        task = Task {
+            let parsed = await Task.detached(priority: .userInitiated) {
+                let content = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+                return ParsedDocument(raw: content)
+            }.value
+            guard !Task.isCancelled, expectedGeneration == generation else { return }
+            completion(parsed)
+        }
+    }
+
+    func cancel() {
+        generation &+= 1
+        task?.cancel()
+        task = nil
+    }
+}
+
+@MainActor
+private final class MainActorDebouncer {
+    private var task: Task<Void, Never>?
+
+    func schedule(delayNanoseconds: UInt64, action: @escaping () -> Void) {
+        task?.cancel()
+        task = Task {
+            do {
+                try await Task.sleep(nanoseconds: delayNanoseconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            action()
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+    }
+}
+
+/// Latest-only, debounced document search. Results contain one entry per
+/// matching block because navigation is block-based and the renderer already
+/// highlights every occurrence inside that block.
+@MainActor
+private final class DocumentSearchCoordinator {
+    private var generation = 0
+    private var task: Task<Void, Never>?
+
+    func search(blocks: [String], query: String, completion: @escaping ([Int]) -> Void) {
+        generation &+= 1
+        let expectedGeneration = generation
+        task?.cancel()
+        task = Task {
+            do {
+                try await Task.sleep(nanoseconds: 90_000_000)
+            } catch {
+                return
+            }
+            let matchingBlocks = await Task.detached(priority: .userInitiated) {
+                blocks.indices.filter { index in
+                    blocks[index].range(of: query, options: .caseInsensitive) != nil
+                }
+            }.value
+            guard !Task.isCancelled, expectedGeneration == generation else { return }
+            completion(matchingBlocks)
+        }
+    }
+
+    func cancel() {
+        generation &+= 1
+        task?.cancel()
+        task = nil
+    }
+}
+
+@MainActor
+private final class DirectoryLoadCoordinator {
+    private var generation = 0
+    private var task: Task<Void, Never>?
+
+    func scan(url: URL, completion: @escaping ([URL]) -> Void) {
+        generation &+= 1
+        let expectedGeneration = generation
+        task?.cancel()
+        task = Task {
+            let files = await Task.detached(priority: .userInitiated) {
+                let exts: Set<String> = ["md", "markdown", "mdown"]
+                let fm = FileManager.default
+                guard let contents = try? fm.contentsOfDirectory(
+                    at: url,
+                    includingPropertiesForKeys: [.isReadableKey],
+                    options: [.skipsHiddenFiles]
+                ) else { return [URL]() }
+                return contents
+                    .filter { exts.contains($0.pathExtension.lowercased()) }
+                    .filter { fm.isReadableFile(atPath: $0.path) }
+                    .sorted {
+                        $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending
+                    }
+            }.value
+            guard !Task.isCancelled, expectedGeneration == generation else { return }
+            completion(files)
+        }
+    }
+
+    func cancel() {
+        generation &+= 1
+        task?.cancel()
+        task = nil
+    }
+}
 
 /// One frame of browser-style back/forward state: which file, plus where
 /// we were scrolled to inside it. Same-doc fragment clicks push a snapshot
@@ -34,16 +205,13 @@ struct ContentView: View {
     // O(N) full re-parses, pegging the main thread on
     // GraphHost.flushTransactions.
     @State private var document: ParsedDocument = .empty
-    private var rawMarkdown: String {
-        get { document.raw }
-        nonmutating set {
-            if newValue != document.raw {
-                document = ParsedDocument(raw: newValue)
-            }
-        }
-    }
+    private var rawMarkdown: String { document.raw }
+    @State private var documentLoader = DocumentLoadCoordinator()
+    @State private var directoryLoader = DirectoryLoadCoordinator()
+    @State private var hostWindow = WeakWindowBox()
     @State private var sidebarWidth: CGFloat = 240
     @State private var dragHandleHovered = false
+    @State private var sidebarDragStartWidth: CGFloat?
 
     /// Sidebar collapse state. Defaults to false (sidebar open) on first
     /// launch; persists via @AppStorage so the user's choice survives
@@ -59,7 +227,6 @@ struct ContentView: View {
     @AppStorage("mdv_inspector_visible") private var inspectorVisible: Bool = false
     @State private var tocSelectedBlock: Int? = nil
     @State private var tocScrollTrigger: Int? = nil
-    @State private var hoveredHeading: Int? = nil
     @State private var tocSearchQuery: String = ""
     @State private var tocSearchVisible: Bool = false
     @FocusState private var tocSearchFocused: Bool
@@ -117,14 +284,12 @@ struct ContentView: View {
     @AppStorage("mdv_bookmarks_height") private var bookmarksHeight: Double = 240
     @AppStorage("mdv_bookmarks_expanded") private var bookmarksExpandedRaw: Bool = false
     @State private var bookmarksDividerHovered = false
-    @State private var hoveredBookmark: Int64? = nil
+    @State private var bookmarksDragStartHeight: Double?
     @State private var dropTargetBookmarkID: Int64? = nil
-    @State private var hoveredPlaceholder = false
 
-    /// Block-indices currently visible in the markdown viewport. Updated via
-    /// each block's .onAppear / .onDisappear. The minimum is the topmost
-    /// visible block, which is what we anchor a new bookmark to.
-    @State private var visibleBlocks: Set<Int> = []
+    /// Non-observable viewport bookkeeping. Mutating this from row lifecycle
+    /// callbacks must not invalidate the LazyVStack that emitted the callback.
+    @State private var viewportTracker = DocumentViewportTracker()
 
     // Heading-click copy. Clicking a heading copies that heading's full
     // section (heading + content down to the next same-or-higher-level
@@ -135,14 +300,7 @@ struct ContentView: View {
     // intentionally gone (annoying in practice when you actually wanted
     // to grab a phrase).
     @State private var flashingBlocks: Set<Int> = []
-    /// Workitem for the flash-clear timer, kept around so re-clicks can
-    /// cancel and restart cleanly (otherwise rapid clicks would race the
-    /// clear of an earlier flash).
-    @State private var flashClearWork: DispatchWorkItem? = nil
-    /// Block the mouse is currently hovering. Drives the bookmark-anchor
-    /// indicator (subtle accent stripe + tint) so the user can see what
-    /// ⌘D will bookmark — there's no caret in a viewer.
-    @State private var hoveredBlock: Int? = nil
+    @State private var flashClearDebouncer = MainActorDebouncer()
     /// When non-nil, the markdown view scrolls to this block on next layout.
     /// Used after loading a file via a bookmark / ⌘0 to land on the anchor.
     @State private var pendingAnchorBlock: Int? = nil
@@ -198,23 +356,25 @@ struct ContentView: View {
     // dismissed via a debounced DispatchWorkItem so repeated ⌘= taps
     // keep the HUD visible without flicker.
     @State private var zoomHUDVisible = false
-    @State private var zoomHUDDismiss: DispatchWorkItem?
+    @State private var zoomHUDDismiss = MainActorDebouncer()
 
     // Find
     @State private var isSearching = false
     @State private var query = ""
     @State private var matches: [SearchMatch] = []
+    @State private var matchedBlockIndices: Set<Int> = []
     @State private var currentMatchIndex: Int = 0
     @State private var findFieldRequestFocus: Bool = false
     @StateObject private var keyMonitor = KeyMonitor()
+    @State private var documentSearch = DocumentSearchCoordinator()
 
     // Global (cross-history) search
     @State private var globalQuery: String = ""
     @State private var globalSearchVisible: Bool = false
     @State private var globalHits: [Database.SearchHit] = []
     @State private var globalSearchToken: Int = 0
-    @State private var hoveredHit: UUID? = nil
     @FocusState private var globalSearchFocused: Bool
+    @State private var globalSearchDebouncer = MainActorDebouncer()
 
     /// Tracks which pane the user most recently clicked into, so Cmd-F can route
     /// the find action correctly. SwiftUI's List on macOS doesn't reliably hand
@@ -223,10 +383,10 @@ struct ContentView: View {
     /// NSEvent local mouse-down monitor and classify clicks by x-coordinate relative
     /// to the sidebar.
     enum PaneFocus { case sidebar, viewer }
-    @StateObject private var paneTracker = PaneTracker()
+    @State private var paneTracker = PaneTracker()
 
-    final class PaneTracker: ObservableObject {
-        @Published var lastFocusedPane: PaneFocus = .viewer
+    final class PaneTracker {
+        var lastFocusedPane: PaneFocus = .viewer
         var sidebarRightEdge: CGFloat = 240
         private var monitor: Any?
 
@@ -302,10 +462,11 @@ struct ContentView: View {
         .preferredColorScheme(themes.current.isDark ? .dark : .light)
         .environment(\.openURL, OpenURLAction { url in handleLinkClick(url) })
         .background(WindowAccessor { window in
+            hostWindow.value = window
             applyThemeToWindow(window)
         })
         .onChange(of: themes.current.id) { _ in
-            for window in NSApp.windows { applyThemeToWindow(window) }
+            if let window = hostWindow.value { applyThemeToWindow(window) }
         }
         .onChange(of: selectedEntry) { _ in
             // Cross-doc back-stack push. Skip if a stack walk
@@ -362,25 +523,29 @@ struct ContentView: View {
         .navigationTitle(selectedEntry?.filename ?? "mdv")
         .toolbar { toolbarContent }
         .modifier(NotificationHandlers(
-            openFile: openFileDialog,
-            openFileInNewWindow: openFileDialogInNewWindow,
-            openURLInWindow: { url in loadFile(url) },
+            openFile: { performIfCommandWindow { openFileDialog() } },
+            openFileInNewWindow: { performIfCommandWindow { openFileDialogInNewWindow() } },
+            openURLInWindow: { url in performIfCommandWindow { loadFile(url) } },
             findInDocument: {
-                if shouldRouteToGlobalSearch() { focusGlobalSearch() } else { openFind() }
+                performIfCommandWindow {
+                    if shouldRouteToGlobalSearch() { focusGlobalSearch() } else { openFind() }
+                }
             },
-            searchHistory: focusGlobalSearch,
-            toggleBookmark: addBookmarkAtCurrentSpot,
-            openBookmarkSlot: { n in openBookmarkSlot(n) },
-            setPlaceholder: setPlaceholder,
-            jumpToPlaceholder: jumpToPlaceholder,
-            chooseExternalEditor: pickEditor,
+            searchHistory: { performIfCommandWindow { focusGlobalSearch() } },
+            toggleBookmark: { performIfCommandWindow { addBookmarkAtCurrentSpot() } },
+            openBookmarkSlot: { n in performIfCommandWindow { openBookmarkSlot(n) } },
+            setPlaceholder: { performIfCommandWindow { setPlaceholder() } },
+            jumpToPlaceholder: { performIfCommandWindow { jumpToPlaceholder() } },
+            chooseExternalEditor: { performIfCommandWindow { pickEditor() } },
             openInExternalEditor: {
-                if editorAppPath.isEmpty { pickEditor() } else { openCurrentFileInEditor() }
+                performIfCommandWindow {
+                    if editorAppPath.isEmpty { pickEditor() } else { openCurrentFileInEditor() }
+                }
             },
-            forgetExternalEditor: { editorAppPath = "" },
-            navigateBack: goBack,
-            navigateForward: goForward,
-            toggleSidebar: toggleSidebar
+            forgetExternalEditor: { performIfCommandWindow { editorAppPath = "" } },
+            navigateBack: { performIfCommandWindow { goBack() } },
+            navigateForward: { performIfCommandWindow { goForward() } },
+            toggleSidebar: { performIfCommandWindow { toggleSidebar() } }
         ))
         .onOpenURL { url in
             loadFile(url)
@@ -413,7 +578,7 @@ struct ContentView: View {
             if isSearching { recomputeMatches() }
             // Drop any in-progress copy flash on doc swap — block indices
             // no longer refer to the same content.
-            flashClearWork?.cancel()
+            flashClearDebouncer.cancel()
             flashingBlocks = []
             // Visible-block tracking carries indices from the leaving doc.
             // We can't just `removeAll()`: SwiftUI's `ForEach(id: \.offset)`
@@ -427,7 +592,7 @@ struct ContentView: View {
             // (because their views were never unmounted), and SwiftUI's
             // `.onAppear` / `.onDisappear` will manage the rest as the
             // user scrolls.
-            visibleBlocks = visibleBlocks.filter { $0 < blocks.count }
+            viewportTracker.documentChanged(blockCount: blocks.count)
             // Anchor precedence on a new document load:
             //   1. bookmark / placeholder jump (pendingPostLoadAnchor)
             //   2. fragment link click (pendingFragment)
@@ -468,9 +633,12 @@ struct ContentView: View {
             let shouldRestoreScroll = pendingScrollRestore && !anchorClaimed
             pendingScrollRestore = false
             if shouldRestoreScroll, let entry = selectedEntry {
-                var landingBlock = 0
-                if let saved = Database.shared.loadScrollPosition(path: entry.path),
-                   saved.blockIndex > 0 {
+                let expectedPath = entry.path
+                let expectedRaw = rawMarkdown
+                Database.shared.loadScrollPosition(path: expectedPath) { saved, currentMtime in
+                    guard selectedEntry?.path == expectedPath, rawMarkdown == expectedRaw else { return }
+                    var landingBlock = 0
+                    if let saved, saved.blockIndex > 0 {
                     // Two safety nets before honoring the saved anchor:
                     //   1. mtime — markdown files change behind our back
                     //      (user edits in another app, git checkout,
@@ -484,7 +652,6 @@ struct ContentView: View {
                     //      end of the (now shorter) document, fall back
                     //      to the top explicitly rather than silently
                     //      clamping to the last block.
-                    let currentMtime = (try? FileManager.default.attributesOfItem(atPath: entry.path)[.modificationDate] as? Date)??.timeIntervalSince1970
                     let mtimeMatches = currentMtime.map { abs($0 - saved.fileMtime) < 1.0 } ?? false
                     let inBounds = saved.blockIndex < blocks.count
                     if mtimeMatches && inBounds {
@@ -494,8 +661,9 @@ struct ContentView: View {
                             fingerprint: saved.blockFingerprint
                         )
                     }
+                    }
+                    pendingAnchorBlock = landingBlock
                 }
-                pendingAnchorBlock = landingBlock
             }
         }
         .onChange(of: isSearching) { active in
@@ -512,8 +680,6 @@ struct ContentView: View {
                 loadFile(url)
             } else if let last = history.entries.first {
                 selectedEntry = last
-                loadCurrentEntry()
-                lastLoadedEntry = last
             }
         }
         .onDisappear {
@@ -522,6 +688,13 @@ struct ContentView: View {
             if let entry = selectedEntry {
                 persistScrollPosition(for: entry)
             }
+            documentLoader.cancel()
+            directoryLoader.cancel()
+            documentSearch.cancel()
+            globalSearchDebouncer.cancel()
+            flashClearDebouncer.cancel()
+            zoomHUDDismiss.cancel()
+            fileWatcher.cancel()
             paneTracker.uninstall()
         }
         .onChange(of: sidebarWidth) { newValue in
@@ -529,6 +702,15 @@ struct ContentView: View {
                 paneTracker.sidebarRightEdge = newValue + 8
             }
         }
+    }
+
+    private func performIfCommandWindow(_ action: () -> Void) {
+        guard let window = hostWindow.value else {
+            if NSApp.keyWindow == nil { action() }
+            return
+        }
+        guard window.isKeyWindow else { return }
+        action()
     }
 
     /// Pushes the current theme into the host NSWindow. We let SwiftUI's
@@ -751,13 +933,13 @@ struct ContentView: View {
     }
 
     private func hitRow(_ hit: Database.SearchHit) -> some View {
-        let isHovered = hoveredHit == hit.id
         let isCurrent = selectedEntry?.path == hit.path
 
-        return Button {
-            openHit(hit)
-        } label: {
-            VStack(alignment: .leading, spacing: 3) {
+        return HoverStateView { isHovered in
+            Button {
+                openHit(hit)
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Image(systemName: "doc.text")
                         .font(.system(size: 11))
@@ -784,20 +966,18 @@ struct ContentView: View {
                 .font(.system(size: 10))
                 .lineLimit(1)
                 .truncationMode(.head)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isCurrent ? Color.accentColor : (isHovered ? Color.primary.opacity(0.06) : Color.clear))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(isCurrent ? Color.accentColor : (isHovered ? Color.primary.opacity(0.06) : Color.clear))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 6)
-        .onHover { inside in
-            hoveredHit = inside ? hit.id : nil
+            .buttonStyle(.plain)
+            .padding(.horizontal, 6)
         }
     }
 
@@ -836,13 +1016,16 @@ struct ContentView: View {
         globalSearchToken &+= 1
         let token = globalSearchToken
         guard !q.trimmingCharacters(in: .whitespaces).isEmpty else {
+            globalSearchDebouncer.cancel()
             globalHits = []
             return
         }
-        Database.shared.search(query: q) { hits in
-            // Drop stale results from a query the user has since edited.
-            guard token == globalSearchToken else { return }
-            globalHits = hits
+        globalSearchDebouncer.schedule(delayNanoseconds: 140_000_000) {
+            Database.shared.search(query: q) { hits in
+                // Drop stale results from a query the user has since edited.
+                guard token == globalSearchToken else { return }
+                globalHits = hits
+            }
         }
     }
 
@@ -874,6 +1057,7 @@ struct ContentView: View {
     }
 
     private func clearGlobalSearch() {
+        globalSearchDebouncer.cancel()
         globalQuery = ""
         globalHits = []
         globalSearchFocused = false
@@ -1127,9 +1311,12 @@ struct ContentView: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
-                    let newWidth = sidebarWidth + value.translation.width
+                    let start = sidebarDragStartWidth ?? sidebarWidth
+                    if sidebarDragStartWidth == nil { sidebarDragStartWidth = start }
+                    let newWidth = start + value.translation.width
                     sidebarWidth = min(max(newWidth, minSidebarWidth), maxSidebarWidth)
                 }
+                .onEnded { _ in sidebarDragStartWidth = nil }
         )
     }
 
@@ -1211,76 +1398,27 @@ struct ContentView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(Array(blocks.enumerated()), id: \.offset) { (idx, block) in
-                                blockView(block: block, idx: idx)
-                                    .modifier(BlockTextSelection(isHeading: isHeadingBlock(idx)))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 4)
-                                            .fill(blockBackground(forBlock: idx))
-                                            .animation(.easeOut(duration: 0.18), value: currentMatchIndex)
-                                            .animation(.easeOut(duration: 0.18), value: matches)
-                                            .animation(.easeOut(duration: 0.18), value: isSearching)
-                                            .animation(.easeOut(duration: 0.12), value: hoveredBlock)
-                                    )
-                                    .background(
-                                        // Brief flash after a heading-click copy: the
-                                        // copied section's blocks paint with the accent
-                                        // tint for ~0.6s, then clear. Gives the user
-                                        // confirmation that the click did something
-                                        // without a popup or toast.
-                                        Group {
-                                            if flashingBlocks.contains(idx) {
-                                                RoundedRectangle(cornerRadius: 4)
-                                                    .fill(themes.current.accent.opacity(0.18))
-                                            }
-                                        }
-                                        .animation(.easeOut(duration: 0.18), value: flashingBlocks)
-                                    )
-                                    .overlay(alignment: .leading) {
-                                        // Accent stripe along the left edge of the hovered block —
-                                        // this is the "you will bookmark here" affordance, since a
-                                        // read-only viewer has no insertion caret.
-                                        if hoveredBlock == idx && highlightColor(forBlock: idx) == .clear && !flashingBlocks.contains(idx) {
-                                            Rectangle()
-                                                .fill(themes.current.accent)
-                                                .frame(width: 2)
-                                                .padding(.vertical, 1)
-                                                .transition(.opacity)
-                                        }
-                                    }
-                                    .contentShape(Rectangle())
-                                    .id("block-\(idx)")
-                                    .onAppear { visibleBlocks.insert(idx) }
-                                    .onDisappear {
-                                        visibleBlocks.remove(idx)
-                                        if hoveredBlock == idx { hoveredBlock = nil }
-                                    }
-                                    .onHover { inside in
-                                        if inside {
-                                            hoveredBlock = idx
-                                            if isHeadingBlock(idx) {
-                                                NSCursor.pointingHand.push()
-                                            }
-                                        } else {
-                                            if hoveredBlock == idx { hoveredBlock = nil }
-                                            if isHeadingBlock(idx) {
-                                                NSCursor.pop()
-                                            }
-                                        }
-                                    }
-                                    .onTapGesture {
-                                        // Heading single-click → copy the whole section
-                                        // as markdown to the pasteboard. Non-heading
-                                        // blocks: ignore — `.textSelection(.enabled)`
-                                        // owns drag-to-select for prose.
-                                        if isHeadingBlock(idx) {
-                                            copySection(headingAt: idx)
-                                        }
-                                    }
+                            ForEach(blocks.indices, id: \.self) { idx in
+                                MarkdownBlockRow(
+                                    index: idx,
+                                    isHeading: isHeadingBlock(idx),
+                                    findHighlight: blockFindHighlight(forBlock: idx),
+                                    isFlashing: flashingBlocks.contains(idx),
+                                    theme: themes.current,
+                                    viewportTracker: viewportTracker,
+                                    onHeadingTap: { copySection(headingAt: idx) }
+                                ) {
+                                    blockView(block: document.renderBlocks[idx], idx: idx)
+                                }
+                                .id("block-\(idx)")
                             }
                         }
+                        .markdownTheme(themes.resolvedMarkdownTheme())
+                        .markdownCodeSyntaxHighlighter(.mdv(theme: themes.current))
+                        .markdownImageProvider(LocalImageProvider(
+                            baseURL: currentDocumentDirectory,
+                            loadRemoteImages: loadRemoteImages
+                        ))
                         .padding(.horizontal, themes.current.articleHorizontalPadding)
                         .padding(.vertical, 28)
                         .frame(maxWidth: themes.current.articleMaxWidth ?? .infinity, alignment: .leading)
@@ -1382,12 +1520,9 @@ struct ContentView: View {
 
     private func showZoomHUD() {
         zoomHUDVisible = true
-        zoomHUDDismiss?.cancel()
-        let task = DispatchWorkItem {
+        zoomHUDDismiss.schedule(delayNanoseconds: 900_000_000) {
             zoomHUDVisible = false
         }
-        zoomHUDDismiss = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: task)
     }
 
     private var blocks: [String] { document.blocks }
@@ -1396,7 +1531,7 @@ struct ContentView: View {
 
     /// True if the block at `idx` is an ATX heading (`#`, `##`, `###`).
     private func isHeadingBlock(_ idx: Int) -> Bool {
-        tocHeadings.contains(where: { $0.blockIndex == idx })
+        document.headingBlockIndices.contains(idx)
     }
 
     /// Range of blocks that make up the section starting at the heading
@@ -1430,13 +1565,10 @@ struct ContentView: View {
         NSPasteboard.general.setString(text, forType: .string)
 
         // Visual confirmation flash.
-        flashClearWork?.cancel()
         flashingBlocks = Set(span)
-        let work = DispatchWorkItem {
+        flashClearDebouncer.schedule(delayNanoseconds: 600_000_000) {
             flashingBlocks = []
         }
-        flashClearWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
     }
 
     // MARK: - Table of Contents
@@ -1510,9 +1642,12 @@ struct ContentView: View {
                     let minToc: CGFloat = 80
                     let minBookmarks: CGFloat = 120
                     let maxBookmarks = max(minBookmarks, totalHeight - minToc - header - 8)
-                    let proposed = CGFloat(bookmarksHeight) - value.translation.height
+                    let start = bookmarksDragStartHeight ?? bookmarksHeight
+                    if bookmarksDragStartHeight == nil { bookmarksDragStartHeight = start }
+                    let proposed = CGFloat(start) - value.translation.height
                     bookmarksHeight = Double(min(max(proposed, minBookmarks), maxBookmarks))
                 }
+                .onEnded { _ in bookmarksDragStartHeight = nil }
         )
     }
 
@@ -1763,10 +1898,11 @@ struct ContentView: View {
     private func placeholderRow(_ p: PlaceholderAnchor) -> some View {
         let missing = !FileManager.default.fileExists(atPath: p.path)
         let isCurrent = placeholderIsCurrent
-        return Button {
-            jumpToPlaceholder()
-        } label: {
-            HStack(spacing: 8) {
+        return HoverStateView { isHovered in
+            Button {
+                jumpToPlaceholder()
+            } label: {
+                HStack(spacing: 8) {
                 Image(systemName: "pin.fill")
                     .font(.system(size: 12))
                     .foregroundStyle(
@@ -1800,7 +1936,7 @@ struct ContentView: View {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(
                         isCurrent ? Color.accentColor :
-                        (hoveredPlaceholder ? Color.primary.opacity(0.06) : Color.accentColor.opacity(0.08))
+                        (isHovered ? Color.primary.opacity(0.06) : Color.accentColor.opacity(0.08))
                     )
             )
             .overlay(
@@ -1808,29 +1944,27 @@ struct ContentView: View {
                     .stroke(isCurrent ? Color.clear : Color.accentColor.opacity(0.25), lineWidth: 0.5)
             )
             .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { inside in
-            hoveredPlaceholder = inside
-        }
-        .help("Placeholder — ⌘0 to jump here, ⇧⌘0 to overwrite")
-        .contextMenu {
-            Button("Clear Placeholder") { placeholder = nil }
+            }
+            .buttonStyle(.plain)
+            .help("Placeholder — ⌘0 to jump here, ⇧⌘0 to overwrite")
+            .contextMenu {
+                Button("Clear Placeholder") { placeholder = nil }
+            }
         }
     }
 
     private func bookmarkRow(_ bookmark: Bookmark) -> some View {
         let slot = bookmarks.slotIndex(for: bookmark.id)
         let missing = !bookmark.fileExists
-        let hovered = hoveredBookmark == bookmark.id
         let dropHover = dropTargetBookmarkID == bookmark.id
         let isCurrent = currentBookmarkID == bookmark.id
         let filename = URL(fileURLWithPath: bookmark.path).lastPathComponent
 
-        return Button {
-            loadBookmark(bookmark)
-        } label: {
-            HStack(spacing: 8) {
+        return HoverStateView { isHovered in
+            Button {
+                loadBookmark(bookmark)
+            } label: {
+                HStack(spacing: 8) {
                 Image(systemName: missing ? "exclamationmark.triangle.fill" : "bookmark.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(
@@ -1867,7 +2001,7 @@ struct ContentView: View {
                     .fill(
                         isCurrent ? Color.accentColor :
                         (dropHover ? Color.accentColor.opacity(0.18) :
-                        (hovered ? Color.primary.opacity(0.06) : Color.clear))
+                        (isHovered ? Color.primary.opacity(0.06) : Color.clear))
                     )
             )
             .overlay(alignment: .top) {
@@ -1878,10 +2012,8 @@ struct ContentView: View {
                 }
             }
             .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { inside in
-            hoveredBookmark = inside ? bookmark.id : nil
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -1904,27 +2036,24 @@ struct ContentView: View {
 
     private func tocRow(_ heading: TOCHeading) -> some View {
         let isCurrent = tocSelectedBlock == heading.blockIndex
-        let isHovered = hoveredHeading == heading.blockIndex
         let leadingIndent: CGFloat = CGFloat(heading.level - 1) * 14
         let theme = themes.current
         let foreground: Color = {
             if isCurrent { return theme.background }
             return heading.level == 1 ? theme.text : theme.secondaryText
         }()
-        let rowBackground: Color = {
-            if isCurrent { return theme.accent }
-            if isHovered { return theme.text.opacity(0.08) }
-            return .clear
-        }()
-
-        return Button {
-            // Treat a TOC click like a same-doc fragment click: push a
-            // snapshot of where we were so ⌘← can scroll back.
-            pushSameDocSnapshot()
-            tocSelectedBlock = heading.blockIndex
-            tocScrollTrigger = heading.blockIndex
-        } label: {
-            HStack(spacing: 0) {
+        return HoverStateView { isHovered in
+            let rowBackground: Color = isCurrent
+                ? theme.accent
+                : (isHovered ? theme.text.opacity(0.08) : .clear)
+            Button {
+                // Treat a TOC click like a same-doc fragment click: push a
+                // snapshot of where we were so ⌘← can scroll back.
+                pushSameDocSnapshot()
+                tocSelectedBlock = heading.blockIndex
+                tocScrollTrigger = heading.blockIndex
+            } label: {
+                HStack(spacing: 0) {
                 Spacer().frame(width: leadingIndent)
                 Text(heading.text)
                     .font(.system(size: 12, weight: heading.level == 1 ? .semibold : .regular))
@@ -1932,19 +2061,17 @@ struct ContentView: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(rowBackground)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 4))
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(rowBackground)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 4))
-        }
-        .buttonStyle(.plain)
-        .onHover { inside in
-            hoveredHeading = inside ? heading.blockIndex : nil
+            .buttonStyle(.plain)
         }
     }
 
@@ -2021,23 +2148,17 @@ struct ContentView: View {
     /// Other blocks keep MarkdownUI's full rendering and rely on the
     /// block-level tint for find feedback.
     @ViewBuilder
-    private func blockView(block: String, idx: Int) -> some View {
-        if shouldInlineHighlight(block: block, idx: idx) {
+    private func blockView(block: ParsedBlock, idx: Int) -> some View {
+        if shouldInlineHighlight(block: block.raw, idx: idx) {
             // Find-highlight path: render straight punctuation. Smartening
             // here would shift character offsets and misalign the yellow
             // highlight ranges (which were computed against rawMarkdown).
             // The mismatch only surfaces while find is active in matched
             // blocks; everything else still gets smart typography.
-            Text(highlightedAttributedString(for: block, idx: idx))
+            Text(highlightedAttributedString(for: block.raw, idx: idx))
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            Markdown(smartTypographyEnabled ? smartenMarkdown(block) : block)
-                .markdownTheme(themes.current.markdownTheme(scale: themes.fontScale))
-                .markdownCodeSyntaxHighlighter(.mdv(theme: themes.current))
-                .markdownImageProvider(LocalImageProvider(
-                    baseURL: currentDocumentDirectory,
-                    loadRemoteImages: loadRemoteImages
-                ))
+            Markdown(block.content(useSmartTypography: smartTypographyEnabled))
         }
     }
 
@@ -2226,7 +2347,7 @@ struct ContentView: View {
 
     private func shouldInlineHighlight(block: String, idx: Int) -> Bool {
         guard isSearching, !query.isEmpty else { return false }
-        guard matches.contains(where: { $0.blockIndex == idx }) else { return false }
+        guard matchedBlockIndices.contains(idx) else { return false }
         let trimmed = block.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") { return false }
         // Crude table detection: header row of pipes followed by an alignment row.
@@ -2290,20 +2411,20 @@ struct ContentView: View {
 
     private func recomputeMatches() {
         guard !query.isEmpty else {
+            documentSearch.cancel()
             matches = []
+            matchedBlockIndices = []
             currentMatchIndex = 0
             return
         }
-        var found: [SearchMatch] = []
-        for (i, block) in blocks.enumerated() {
-            var searchRange = block.startIndex..<block.endIndex
-            while let r = block.range(of: query, options: .caseInsensitive, range: searchRange) {
-                found.append(SearchMatch(blockIndex: i))
-                searchRange = r.upperBound..<block.endIndex
-            }
+        let expectedQuery = query
+        documentSearch.search(blocks: blocks, query: expectedQuery) { blockIndices in
+            guard query == expectedQuery else { return }
+            let found = blockIndices.map { SearchMatch(blockIndex: $0) }
+            matches = found
+            matchedBlockIndices = Set(blockIndices)
+            currentMatchIndex = 0
         }
-        matches = found
-        currentMatchIndex = 0
     }
 
     private func openFind() {
@@ -2320,7 +2441,9 @@ struct ContentView: View {
             isSearching = false
         }
         query = ""
+        documentSearch.cancel()
         matches = []
+        matchedBlockIndices = []
         currentMatchIndex = 0
     }
 
@@ -2334,24 +2457,15 @@ struct ContentView: View {
         currentMatchIndex = (currentMatchIndex - 1 + matches.count) % matches.count
     }
 
-    private func highlightColor(forBlock idx: Int) -> Color {
-        guard isSearching, !matches.isEmpty else { return .clear }
+    private func blockFindHighlight(forBlock idx: Int) -> BlockFindHighlight {
+        guard isSearching, !matches.isEmpty else { return .none }
         let isCurrent = matches.indices.contains(currentMatchIndex)
             && matches[currentMatchIndex].blockIndex == idx
-        if isCurrent { return Color.yellow.opacity(0.35) }
-        if matches.contains(where: { $0.blockIndex == idx }) {
-            return Color.yellow.opacity(0.12)
+        if isCurrent { return .current }
+        if matchedBlockIndices.contains(idx) {
+            return .match
         }
-        return .clear
-    }
-
-    /// Background fill for a markdown block. Find highlights win over hover so
-    /// search-in-progress feedback isn't drowned out by mouse position.
-    private func blockBackground(forBlock idx: Int) -> Color {
-        let find = highlightColor(forBlock: idx)
-        if find != .clear { return find }
-        if hoveredBlock == idx { return themes.current.accent.opacity(0.07) }
-        return .clear
+        return .none
     }
 
     private func scrollToCurrentMatch(proxy: ScrollViewProxy) {
@@ -2459,6 +2573,7 @@ struct ContentView: View {
             loadDirectory(url)
             return
         }
+        directoryLoader.cancel()
         guard FileManager.default.isReadableFile(atPath: url.path) else { return }
         let entry = history.add(path: url.path)
         selectedEntry = entry
@@ -2469,34 +2584,21 @@ struct ContentView: View {
     /// document to render, and seed history with the rest of the directory's
     /// markdown files so the sidebar surfaces them as siblings.
     private func loadDirectory(_ url: URL) {
-        let exts: Set<String> = ["md", "markdown", "mdown"]
-        let fm = FileManager.default
-        guard let contents = try? fm.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else { return }
-
-        let mdFiles = contents
-            .filter { exts.contains($0.pathExtension.lowercased()) }
-            .filter { fm.isReadableFile(atPath: $0.path) }
-            .sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
-
-        guard !mdFiles.isEmpty else { return }
-
-        let primary = mdFiles.first {
-            $0.deletingPathExtension().lastPathComponent.caseInsensitiveCompare("README") == .orderedSame
-        } ?? mdFiles[0]
-
-        // Seed siblings into history first (in reverse-alpha order, so once
-        // each insert prepends, they end up alphabetical underneath the
-        // primary). Primary is added last so it lands at the top.
-        let siblings = mdFiles.filter { $0 != primary }.reversed()
-        for sibling in siblings {
-            _ = history.add(path: sibling.path)
+        directoryLoader.scan(url: url) { mdFiles in
+            guard !mdFiles.isEmpty else { return }
+            let primary = mdFiles.first {
+                $0.deletingPathExtension().lastPathComponent.caseInsensitiveCompare("README") == .orderedSame
+            } ?? mdFiles[0]
+            let displayOrder = [primary.path] + mdFiles
+                .filter { $0 != primary }
+                .map(\.path)
+            if let entry = history.addBatch(
+                pathsInDisplayOrder: displayOrder,
+                primaryPath: primary.path
+            ) {
+                selectedEntry = entry
+            }
         }
-        let entry = history.add(path: primary.path)
-        selectedEntry = entry
     }
 
     // MARK: - Bookmarks
@@ -2509,7 +2611,7 @@ struct ContentView: View {
     /// Index of the topmost block currently visible in the markdown viewport.
     /// Falls back to 0 if nothing has reported visible yet.
     private var topVisibleBlock: Int {
-        visibleBlocks.min() ?? 0
+        viewportTracker.topVisibleBlock
     }
 
     /// Compute a human-readable title for a block: nearest preceding ATX heading
@@ -2559,7 +2661,7 @@ struct ContentView: View {
         // highlight is the "you'll bookmark here" indicator; if no block is
         // hovered (e.g. user pressed ⌘D from a non-mouse path), fall back to
         // the topmost-visible block.
-        let block = hoveredBlock ?? topVisibleBlock
+        let block = viewportTracker.hoveredBlock ?? topVisibleBlock
         let docBlocks = blocks
         let fp = (block < docBlocks.count) ? bookmarkFingerprint(forBlock: docBlocks[block]) : ""
         let added = bookmarks.add(
@@ -2649,7 +2751,7 @@ struct ContentView: View {
     /// ⇧⌘0: capture current spot as the placeholder. Overwrites any prior value.
     private func setPlaceholder() {
         guard let entry = selectedEntry else { return }
-        let block = hoveredBlock ?? topVisibleBlock
+        let block = viewportTracker.hoveredBlock ?? topVisibleBlock
         let docBlocks = blocks
         let fp = (block < docBlocks.count) ? bookmarkFingerprint(forBlock: docBlocks[block]) : ""
         placeholder = PlaceholderAnchor(
@@ -2681,33 +2783,35 @@ struct ContentView: View {
 
     private func loadCurrentEntry() {
         guard let entry = selectedEntry else {
-            rawMarkdown = ""
+            documentLoader.cancel()
+            document = .empty
             fileWatcher.cancel()
             return
         }
-        let url = URL(fileURLWithPath: entry.path)
         // Mark the upcoming `rawMarkdown` change as a fresh load so the
         // rawMarkdown onChange handler will restore the saved scroll
         // anchor for this file (if any). FileWatcher takes a different
         // path that doesn't set this flag — its reloads should leave
         // the viewport where it is.
         pendingScrollRestore = true
-        if let content = try? String(contentsOf: url, encoding: .utf8) {
-            rawMarkdown = content
-        } else {
-            rawMarkdown = ""
-        }
+        loadDocument(atPath: entry.path)
         // Re-arm the watcher for the (possibly new) selected file so an
         // external editor saving the file pushes the changes back into
         // the viewer without the user having to reopen.
         let watchedPath = entry.path
         fileWatcher.watch(path: watchedPath) {
-            // Still on the same entry? Re-read from disk.
+            // Still on the same entry? Re-read and parse off-main. Watcher
+            // reloads deliberately do not request saved-scroll restoration.
             guard let current = self.selectedEntry, current.path == watchedPath else { return }
-            let fresh = (try? String(contentsOfFile: watchedPath, encoding: .utf8)) ?? ""
-            if fresh != self.rawMarkdown {
-                self.rawMarkdown = fresh
-            }
+            self.pendingScrollRestore = false
+            self.loadDocument(atPath: watchedPath)
+        }
+    }
+
+    private func loadDocument(atPath path: String) {
+        documentLoader.load(path: path) { parsed in
+            guard selectedEntry?.path == path, parsed != document else { return }
+            document = parsed
         }
     }
 
@@ -2727,17 +2831,10 @@ struct ContentView: View {
         let fp = (idx >= 0 && idx < docBlocks.count)
             ? bookmarkFingerprint(forBlock: docBlocks[idx])
             : ""
-        // Stamp the file's current mtime alongside the anchor — on restore we
-        // compare to the file's mtime at load time and invalidate the anchor
-        // if the file has changed under us. The fingerprint already gives us
-        // resilience to *small* edits, but a wholesale rewrite could leave the
-        // user dropped into nonsense.
-        let mtime = (try? FileManager.default.attributesOfItem(atPath: entry.path)[.modificationDate] as? Date)??.timeIntervalSince1970 ?? 0
         Database.shared.saveScrollPosition(
             path: entry.path,
             blockIndex: idx,
-            fingerprint: fp,
-            fileMtime: mtime
+            fingerprint: fp
         )
     }
 
@@ -2762,25 +2859,62 @@ struct ContentView: View {
 /// `document.raw`, so existing read/write sites are unchanged but each
 /// scroll tick reads `blocks`/`tocHeadings` in O(1) instead of re-splitting
 /// the whole raw string per visible row.
+fileprivate struct ParsedBlock {
+    let raw: String
+    let plainContent: MarkdownContent
+    let smartContent: MarkdownContent?
+
+    init(raw: String) {
+        self.raw = raw
+        self.plainContent = MarkdownContent(raw)
+        let smartened = smartenMarkdown(raw)
+        self.smartContent = smartened == raw ? nil : MarkdownContent(smartened)
+    }
+
+    func content(useSmartTypography: Bool) -> MarkdownContent {
+        if useSmartTypography, let smartContent { return smartContent }
+        return plainContent
+    }
+}
+
 fileprivate struct ParsedDocument: Equatable {
     let raw: String
     let blocks: [String]
+    let renderBlocks: [ParsedBlock]
     let tocHeadings: [ContentView.TOCHeading]
+    let headingBlockIndices: Set<Int>
 
-    static let empty = ParsedDocument(raw: "", blocks: [], tocHeadings: [])
+    static let empty = ParsedDocument(
+        raw: "",
+        blocks: [],
+        renderBlocks: [],
+        tocHeadings: [],
+        headingBlockIndices: []
+    )
 
-    private init(raw: String, blocks: [String], tocHeadings: [ContentView.TOCHeading]) {
+    private init(
+        raw: String,
+        blocks: [String],
+        renderBlocks: [ParsedBlock],
+        tocHeadings: [ContentView.TOCHeading],
+        headingBlockIndices: Set<Int>
+    ) {
         self.raw = raw
         self.blocks = blocks
+        self.renderBlocks = renderBlocks
         self.tocHeadings = tocHeadings
+        self.headingBlockIndices = headingBlockIndices
     }
 
     init(raw: String) {
         let blocks = Self.parseBlocks(raw)
+        let tocHeadings = Self.parseTOC(blocks: blocks)
         self.init(
             raw: raw,
             blocks: blocks,
-            tocHeadings: Self.parseTOC(blocks: blocks)
+            renderBlocks: blocks.map(ParsedBlock.init),
+            tocHeadings: tocHeadings,
+            headingBlockIndices: Set(tocHeadings.map(\.blockIndex))
         )
     }
 
@@ -2904,6 +3038,112 @@ private struct BlockTextSelection: ViewModifier {
     }
 }
 
+private struct HoverStateView<Content: View>: View {
+    @State private var isHovered = false
+    let content: (Bool) -> Content
+
+    init(@ViewBuilder content: @escaping (Bool) -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        content(isHovered)
+            .onHover { isHovered = $0 }
+    }
+}
+
+/// A markdown row owns its transient pointer state so crossing a block
+/// boundary only redraws the two affected rows. The parent receives no
+/// published mutation from hover or lazy-stack lifecycle callbacks.
+private struct MarkdownBlockRow<Content: View>: View {
+    let index: Int
+    let isHeading: Bool
+    let findHighlight: BlockFindHighlight
+    let isFlashing: Bool
+    let theme: MDVTheme
+    let viewportTracker: DocumentViewportTracker
+    let onHeadingTap: () -> Void
+    let content: Content
+
+    @State private var isHovered = false
+
+    init(
+        index: Int,
+        isHeading: Bool,
+        findHighlight: BlockFindHighlight,
+        isFlashing: Bool,
+        theme: MDVTheme,
+        viewportTracker: DocumentViewportTracker,
+        onHeadingTap: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.index = index
+        self.isHeading = isHeading
+        self.findHighlight = findHighlight
+        self.isFlashing = isFlashing
+        self.theme = theme
+        self.viewportTracker = viewportTracker
+        self.onHeadingTap = onHeadingTap
+        self.content = content()
+    }
+
+    private var backgroundColor: Color {
+        switch findHighlight {
+        case .current: return .yellow.opacity(0.35)
+        case .match: return .yellow.opacity(0.12)
+        case .none: return isHovered ? theme.accent.opacity(0.07) : .clear
+        }
+    }
+
+    var body: some View {
+        content
+            .modifier(BlockTextSelection(isHeading: isHeading))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(backgroundColor)
+            }
+            .background {
+                if isFlashing {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(theme.accent.opacity(0.18))
+                }
+            }
+            .overlay(alignment: .leading) {
+                if isHovered && findHighlight == .none && !isFlashing {
+                    Rectangle()
+                        .fill(theme.accent)
+                        .frame(width: 2)
+                        .padding(.vertical, 1)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.18), value: findHighlight)
+            .animation(.easeOut(duration: 0.18), value: isFlashing)
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+            .contentShape(Rectangle())
+            .onAppear { viewportTracker.setVisible(index, true) }
+            .onDisappear {
+                viewportTracker.setVisible(index, false)
+                viewportTracker.setHovered(index, false)
+                if isHovered && isHeading { NSCursor.pop() }
+                isHovered = false
+            }
+            .onHover { inside in
+                guard inside != isHovered else { return }
+                isHovered = inside
+                viewportTracker.setHovered(index, inside)
+                if isHeading {
+                    if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+                }
+            }
+            .onTapGesture {
+                if isHeading { onHeadingTap() }
+            }
+    }
+}
+
 // MARK: - Find text field
 
 struct FindField: NSViewRepresentable {
@@ -3004,19 +3244,38 @@ struct VisualEffectView: NSViewRepresentable {
 struct WindowAccessor: NSViewRepresentable {
     let onWindow: (NSWindow) -> Void
 
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onWindow: onWindow)
+    }
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         // .window is nil at make-time; defer to the next runloop tick so
         // SwiftUI has hooked the view into the window hierarchy.
         DispatchQueue.main.async {
-            if let window = view.window { onWindow(window) }
+            if let window = view.window { context.coordinator.attach(window) }
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            if let window = nsView.window { onWindow(window) }
+        context.coordinator.onWindow = onWindow
+        guard let window = nsView.window else { return }
+        context.coordinator.attach(window)
+    }
+
+    final class Coordinator {
+        var onWindow: (NSWindow) -> Void
+        weak var attachedWindow: NSWindow?
+
+        init(onWindow: @escaping (NSWindow) -> Void) {
+            self.onWindow = onWindow
+        }
+
+        func attach(_ window: NSWindow) {
+            guard attachedWindow !== window else { return }
+            attachedWindow = window
+            onWindow(window)
         }
     }
 }
@@ -3079,6 +3338,7 @@ private struct NotificationHandlers: ViewModifier {
 /// naturally without re-opening file descriptors.
 final class FileWatcher {
     private var stream: FSEventStreamRef?
+    private var pendingChange: DispatchWorkItem?
     fileprivate var onChange: (() -> Void)?
     fileprivate var watchedPathResolved: String = ""
 
@@ -3121,8 +3381,17 @@ final class FileWatcher {
                     break
                 }
             }
-            guard matched, let onChange = watcher.onChange else { return }
-            DispatchQueue.main.async(execute: onChange)
+            guard matched else { return }
+            watcher.pendingChange?.cancel()
+            let work = DispatchWorkItem { [weak watcher] in
+                guard let watcher else { return }
+                watcher.pendingChange = nil
+                watcher.onChange?()
+            }
+            watcher.pendingChange = work
+            // Editors commonly emit a write + attribute change + atomic
+            // replacement for one save. Collapse that burst into one reload.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
         }
 
         guard let created = FSEventStreamCreate(
@@ -3142,6 +3411,8 @@ final class FileWatcher {
     }
 
     func cancel() {
+        pendingChange?.cancel()
+        pendingChange = nil
         if let s = stream {
             FSEventStreamStop(s)
             FSEventStreamInvalidate(s)
@@ -3210,65 +3481,12 @@ struct LocalImageProvider: ImageProvider {
 
     @ViewBuilder
     private func localFileImage(_ url: URL) -> some View {
-        if let nsImage = NSImage(contentsOf: url) {
-            // Cap at the image's intrinsic pixel size so we don't upscale
-            // small assets; the column will naturally shrink it for narrow
-            // windows because of `.aspectRatio(contentMode: .fit)`.
-            let size = nsImage.size
-            Image(nsImage: nsImage)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(maxWidth: size.width > 0 ? size.width : nil)
-        } else {
-            missingImagePlaceholder(for: url.lastPathComponent)
-        }
+        LocalFileImageView(url: url)
     }
 
     @ViewBuilder
     private func dataURIImage(_ url: URL) -> some View {
-        if let nsImage = decodeDataURIImage(url) {
-            let size = nsImage.size
-            Image(nsImage: nsImage)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(maxWidth: size.width > 0 ? size.width : nil)
-        } else {
-            missingImagePlaceholder(for: "inline data:")
-        }
-    }
-
-    private func decodeDataURIImage(_ url: URL) -> NSImage? {
-        // data:[<mime>][;base64],<payload>
-        let raw = url.absoluteString
-        guard raw.hasPrefix("data:"),
-              let comma = raw.firstIndex(of: ",") else { return nil }
-        let metaStart = raw.index(raw.startIndex, offsetBy: 5)
-        let meta = String(raw[metaStart..<comma])
-        let payload = String(raw[raw.index(after: comma)...])
-        guard let data = decodeDataURIPayload(meta: meta, payload: payload) else { return nil }
-        return NSImage(data: data)
-    }
-
-    private func decodeDataURIPayload(meta: String, payload: String) -> Data? {
-        if meta.contains(";base64") {
-            return Data(base64Encoded: payload, options: .ignoreUnknownCharacters)
-        }
-        return payload.removingPercentEncoding?.data(using: .utf8)
-    }
-
-    private func missingImagePlaceholder(for name: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "photo")
-                .foregroundStyle(.secondary)
-            Text("image not found: \(name)")
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.08))
-        )
+        InlineDataImageView(dataURI: url.absoluteString)
     }
 
     /// Inert stand-in for a remote image when remote fetching is off. Click
@@ -3328,6 +3546,221 @@ struct LocalImageProvider: ImageProvider {
     }
 }
 
+private enum AsyncImageSource: Hashable {
+    case file(URL)
+    case dataURI(String)
+
+    var displayName: String {
+        switch self {
+        case .file(let url): return url.lastPathComponent
+        case .dataURI: return "inline data:"
+        }
+    }
+
+    var taskID: String {
+        switch self {
+        case .file(let url): return "file|\(url.path)"
+        case .dataURI(let raw): return "data|\(raw.count)|\(raw.hashValue)"
+        }
+    }
+}
+
+private struct LocalFileImageView: View {
+    let url: URL
+    var body: some View { AsyncDecodedImageView(source: .file(url)) }
+}
+
+private struct InlineDataImageView: View {
+    let dataURI: String
+    var body: some View { AsyncDecodedImageView(source: .dataURI(dataURI)) }
+}
+
+private final class DecodedImageCacheEntry {
+    let image: NSImage
+    init(_ image: NSImage) { self.image = image }
+}
+
+private enum DecodedImageCache {
+    static let shared: NSCache<NSString, DecodedImageCacheEntry> = {
+        let cache = NSCache<NSString, DecodedImageCacheEntry>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 256 * 1024 * 1024
+        return cache
+    }()
+}
+
+private struct SendableDecodedImage: @unchecked Sendable {
+    let image: NSImage?
+}
+
+private struct DecodedImageResult: @unchecked Sendable {
+    let image: NSImage
+    let cost: Int
+}
+
+private struct AsyncDecodedImageView: View {
+    let source: AsyncImageSource
+    @State private var image: NSImage?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let image {
+                let size = image.size
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: size.width > 0 ? size.width : nil)
+            } else if failed {
+                HStack(spacing: 6) {
+                    Image(systemName: "photo")
+                        .foregroundStyle(.secondary)
+                    Text("image not found: \(source.displayName)")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.08))
+                )
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(minHeight: 32)
+            }
+        }
+        .task(id: source.taskID) {
+            image = nil
+            failed = false
+            let result = await Task.detached(priority: .userInitiated) {
+                SendableDecodedImage(image: loadDecodedImage(source))
+            }.value
+            guard !Task.isCancelled else { return }
+            image = result.image
+            failed = result.image == nil
+        }
+    }
+}
+
+private func loadDecodedImage(_ source: AsyncImageSource) -> NSImage? {
+    let data: Data
+    let cacheKey: NSString
+    switch source {
+    case .file(let url):
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = attrs?[.size] as? Int ?? 0
+        cacheKey = "file|\(url.path)|\(mtime)|\(size)" as NSString
+        if let cached = DecodedImageCache.shared.object(forKey: cacheKey) { return cached.image }
+        guard let loaded = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        data = loaded
+    case .dataURI(let raw):
+        cacheKey = "data|\(raw.count)|\(raw.hashValue)" as NSString
+        if let cached = DecodedImageCache.shared.object(forKey: cacheKey) { return cached.image }
+        guard raw.hasPrefix("data:"), let comma = raw.firstIndex(of: ",") else { return nil }
+        let metaStart = raw.index(raw.startIndex, offsetBy: 5)
+        let meta = String(raw[metaStart..<comma])
+        let payload = String(raw[raw.index(after: comma)...])
+        if meta.contains(";base64") {
+            guard let decoded = Data(base64Encoded: payload, options: .ignoreUnknownCharacters) else { return nil }
+            data = decoded
+        } else {
+            guard let decoded = payload.removingPercentEncoding?.data(using: .utf8) else { return nil }
+            data = decoded
+        }
+    }
+
+    guard let decoded = decodeImageData(data) else { return nil }
+    DecodedImageCache.shared.setObject(
+        DecodedImageCacheEntry(decoded.image),
+        forKey: cacheKey,
+        cost: decoded.cost
+    )
+    return decoded.image
+}
+
+private func decodeImageData(_ data: Data) -> DecodedImageResult? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: 4096,
+        kCGImageSourceShouldCacheImmediately: true,
+    ]
+    guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+        return nil
+    }
+    let image = NSImage(
+        cgImage: cgImage,
+        size: NSSize(width: cgImage.width, height: cgImage.height)
+    )
+    let cost = max(cgImage.bytesPerRow * cgImage.height, 1)
+    return DecodedImageResult(image: image, cost: cost)
+}
+
+private struct RemoteImageResult: @unchecked Sendable {
+    let image: NSImage?
+    let failure: String?
+    let cost: Int
+}
+
+private actor RemoteImagePipeline {
+    static let shared = RemoteImagePipeline()
+
+    private let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 256 * 1024 * 1024
+        return cache
+    }()
+    private var inFlight: [String: Task<RemoteImageResult, Never>] = [:]
+
+    func image(for url: URL) async -> RemoteImageResult {
+        let key = url.absoluteString
+        if let cached = cache.object(forKey: key as NSString) {
+            return RemoteImageResult(image: cached, failure: nil, cost: 0)
+        }
+        let task: Task<RemoteImageResult, Never>
+        if let existing = inFlight[key] {
+            task = existing
+        } else {
+            task = Task {
+                do {
+                    let (data, response) = try await URLSession.shared.data(from: url)
+                    if let http = response as? HTTPURLResponse,
+                       !(200..<300).contains(http.statusCode) {
+                        return RemoteImageResult(image: nil, failure: "HTTP \(http.statusCode)", cost: 0)
+                    }
+                    let decoded = await Task.detached(priority: .userInitiated) {
+                        decodeImageData(data)
+                    }.value
+                    guard let decoded else {
+                        return RemoteImageResult(image: nil, failure: "not an image", cost: 0)
+                    }
+                    return RemoteImageResult(image: decoded.image, failure: nil, cost: decoded.cost)
+                } catch is CancellationError {
+                    return RemoteImageResult(image: nil, failure: nil, cost: 0)
+                } catch {
+                    return RemoteImageResult(
+                        image: nil,
+                        failure: (error as NSError).localizedDescription,
+                        cost: 0
+                    )
+                }
+            }
+            inFlight[key] = task
+        }
+
+        let result = await task.value
+        if let image = result.image {
+            cache.setObject(image, forKey: key as NSString, cost: result.cost)
+        }
+        inFlight.removeValue(forKey: key)
+        return result
+    }
+}
+
 /// Async fetcher for `http(s)` images, used when the user has opted in via
 /// View → Load Remote Images. Replaces MarkdownUI's `DefaultImageProvider`
 /// because the default silently renders nothing on a 404, DNS failure, or
@@ -3336,21 +3769,13 @@ struct LocalImageProvider: ImageProvider {
 /// progress indicator on a placeholder), loaded (sized image), failed
 /// (error placeholder showing host + reason).
 ///
-/// In-process cache is a single static `NSCache<NSString, NSImage>` keyed
-/// on the URL's absolute string. Cap is the `NSCache` default; macOS
-/// will purge under memory pressure. No persistent disk cache —
-/// URLSession's default cache layer covers HTTP-level reuse.
+/// Fetches are coalesced by URL and decoded into a cost-bounded in-memory
+/// cache. No persistent image cache is needed; URLSession covers HTTP reuse.
 struct RemoteImageView: View {
     let url: URL
 
     @State private var image: NSImage?
     @State private var failure: String?
-
-    static private let cache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
-        c.countLimit = 64
-        return c
-    }()
 
     var body: some View {
         Group {
@@ -3372,33 +3797,13 @@ struct RemoteImageView: View {
     }
 
     private func load() async {
-        let key = url.absoluteString as NSString
-        if let cached = Self.cache.object(forKey: key) {
-            self.image = cached
-            return
-        }
         // Reset state when the URL changes mid-life (.task rerun).
         self.image = nil
         self.failure = nil
-        do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                self.failure = "HTTP \(http.statusCode)"
-                return
-            }
-            guard let img = NSImage(data: data), img.size.width > 0 else {
-                self.failure = "not an image"
-                return
-            }
-            Self.cache.setObject(img, forKey: key)
-            self.image = img
-        } catch is CancellationError {
-            // .task cancelled (URL changed / view recycled). Don't surface
-            // as a failure — caller will re-run with the new URL.
-            return
-        } catch {
-            self.failure = (error as NSError).localizedDescription
-        }
+        let result = await RemoteImagePipeline.shared.image(for: url)
+        guard !Task.isCancelled else { return }
+        self.image = result.image
+        self.failure = result.failure
     }
 
     private var loadingPlaceholder: some View {
@@ -3449,4 +3854,3 @@ struct RemoteImageView: View {
         )
     }
 }
-

@@ -13,7 +13,14 @@ final class Database {
     static let shared = Database()
 
     private let queue = DispatchQueue(label: "com.mdv.app.db", qos: .utility)
+    private let interactiveQueue = DispatchQueue(label: "com.mdv.app.db.interactive", qos: .userInitiated)
+    private let searchQueue = DispatchQueue(label: "com.mdv.app.db.search", qos: .userInitiated)
     private var db: OpaquePointer?
+    /// Small latency-sensitive reads/writes (bookmarks and scroll anchors) use
+    /// their own WAL connection instead of waiting on a full-content FTS update
+    /// running on `db`.
+    private var interactiveDB: OpaquePointer?
+    private var searchDB: OpaquePointer?
 
     struct SearchHit: Identifiable, Hashable {
         let id = UUID()
@@ -55,16 +62,10 @@ final class Database {
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        // Open with SQLITE_OPEN_FULLMUTEX so the single shared connection
-        // is internally serialized: macOS ships libsqlite3 in multi-thread
-        // mode (`sqlite3_threadsafe()` returns 2), under which a single
-        // connection may NOT be used concurrently from multiple threads.
-        // We hit that pattern at startup — HistoryManager.init runs
-        // `Database.shared.reindex(...)` on the bg queue while
-        // BookmarksManager.init runs `loadBookmarks()` and the first file
-        // load runs `loadScrollPosition(...)` on main. Without the mutex,
-        // overlapping `sqlite3_step` calls can SIGSEGV in the pager,
-        // return SQLITE_MISUSE silently, or corrupt the DB file.
+        // The worker connection owns indexing. Separate WAL connections below
+        // serve latency-sensitive bookmark/scroll operations and FTS reads.
+        // FULLMUTEX remains defensive, while the serial queues prevent a slow
+        // file/index update from priority-inverting UI work.
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         if sqlite3_open_v2(url.path, &db, flags, nil) != SQLITE_OK {
             NSLog("[mdv] failed to open db at %@", url.path)
@@ -74,10 +75,30 @@ final class Database {
         // Performance / durability tradeoff: WAL + NORMAL is the standard "fast and safe enough" combo.
         exec("PRAGMA journal_mode = WAL;")
         exec("PRAGMA synchronous = NORMAL;")
+        sqlite3_busy_timeout(db, 2_000)
         migrate()
+
+        if sqlite3_open_v2(url.path, &interactiveDB, flags, nil) != SQLITE_OK {
+            NSLog("[mdv] failed to open interactive db connection at %@", url.path)
+            interactiveDB = nil
+        } else {
+            sqlite3_busy_timeout(interactiveDB, 250)
+            exec("PRAGMA journal_mode = WAL;", on: interactiveDB)
+            exec("PRAGMA synchronous = NORMAL;", on: interactiveDB)
+        }
+
+        let readFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+        if sqlite3_open_v2(url.path, &searchDB, readFlags, nil) != SQLITE_OK {
+            NSLog("[mdv] failed to open search db connection at %@", url.path)
+            searchDB = nil
+        } else {
+            sqlite3_busy_timeout(searchDB, 250)
+        }
     }
 
     deinit {
+        if let searchDB { sqlite3_close(searchDB) }
+        if let interactiveDB { sqlite3_close(interactiveDB) }
         if let db { sqlite3_close(db) }
     }
 
@@ -225,13 +246,19 @@ final class Database {
 
     // MARK: - Bookmarks
     //
-    // Bookmark UI runs synchronously off the main thread because the dataset is
-    // tiny (capped by user attention, not file count) and writes are fan-in:
-    // toggle / reorder / delete. Reads happen during view updates and need to
-    // return on the calling thread to avoid a redraw round-trip.
+    // Bookmark work is serialized on the user-initiated interactive queue.
+    // Reads complete asynchronously on main; the one insert that must return a
+    // SQLite rowid uses a short synchronous hop onto that isolated queue.
 
-    func loadBookmarks() -> [BookmarkRow] {
-        guard let db = db else { return [] }
+    func loadBookmarks(completion: @escaping ([BookmarkRow]) -> Void) {
+        interactiveQueue.async { [weak self] in
+            let rows = self?._loadBookmarks() ?? []
+            DispatchQueue.main.async { completion(rows) }
+        }
+    }
+
+    private func _loadBookmarks() -> [BookmarkRow] {
+        guard let db = interactiveDB else { return [] }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db,
@@ -266,7 +293,25 @@ final class Database {
         blockIndex: Int,
         blockFingerprint: String
     ) -> BookmarkRow? {
-        guard let db = db else { return nil }
+        interactiveQueue.sync {
+            _addBookmark(
+                path: path,
+                title: title,
+                sortOrder: sortOrder,
+                blockIndex: blockIndex,
+                blockFingerprint: blockFingerprint
+            )
+        }
+    }
+
+    private func _addBookmark(
+        path: String,
+        title: String,
+        sortOrder: Int,
+        blockIndex: Int,
+        blockFingerprint: String
+    ) -> BookmarkRow? {
+        guard let db = interactiveDB else { return nil }
         let now = Int64(Date().timeIntervalSince1970)
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -293,7 +338,11 @@ final class Database {
     }
 
     func removeBookmark(id: Int64) {
-        guard let db = db else { return }
+        interactiveQueue.async { [weak self] in self?._removeBookmark(id: id) }
+    }
+
+    private func _removeBookmark(id: Int64) {
+        guard let db = interactiveDB else { return }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         if sqlite3_prepare_v2(db, "DELETE FROM bookmarks WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
@@ -303,7 +352,11 @@ final class Database {
     }
 
     func setBookmarkOrder(idsInOrder ids: [Int64]) {
-        guard let db = db else { return }
+        interactiveQueue.async { [weak self] in self?._setBookmarkOrder(idsInOrder: ids) }
+    }
+
+    private func _setBookmarkOrder(idsInOrder ids: [Int64]) {
+        guard let db = interactiveDB else { return }
         sqlite3_exec(db, "BEGIN;", nil, nil, nil)
         for (idx, id) in ids.enumerated() {
             var stmt: OpaquePointer?
@@ -319,13 +372,24 @@ final class Database {
 
     // MARK: - Scroll positions
     //
-    // Same access pattern as bookmarks: tiny payload, fan-in writes, reads
-    // happen during view updates and need to return on the calling thread.
+    // Same connection/queue as bookmarks. Reads and writes stay off-main.
 
     /// Look up the saved scroll anchor for `path`. Returns nil if the file
     /// has never been viewed (or was never scrolled past block 0).
-    func loadScrollPosition(path: String) -> ScrollPosition? {
-        guard let db = db else { return nil }
+    func loadScrollPosition(
+        path: String,
+        completion: @escaping (ScrollPosition?, TimeInterval?) -> Void
+    ) {
+        interactiveQueue.async { [weak self] in
+            let saved = self?._loadScrollPosition(path: path)
+            let mtime = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date)??
+                .timeIntervalSince1970
+            DispatchQueue.main.async { completion(saved, mtime) }
+        }
+    }
+
+    private func _loadScrollPosition(path: String) -> ScrollPosition? {
+        guard let db = interactiveDB else { return nil }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db,
@@ -342,8 +406,21 @@ final class Database {
     /// Persist (or overwrite) the saved scroll anchor for `path`. Stores the
     /// file's mtime alongside the anchor so a later read can detect a stale
     /// entry without rehashing content.
-    func saveScrollPosition(path: String, blockIndex: Int, fingerprint: String, fileMtime: TimeInterval) {
-        guard let db = db else { return }
+    func saveScrollPosition(path: String, blockIndex: Int, fingerprint: String) {
+        interactiveQueue.async { [weak self] in
+            let fileMtime = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date)??
+                .timeIntervalSince1970 ?? 0
+            self?._saveScrollPosition(
+                path: path,
+                blockIndex: blockIndex,
+                fingerprint: fingerprint,
+                fileMtime: fileMtime
+            )
+        }
+    }
+
+    private func _saveScrollPosition(path: String, blockIndex: Int, fingerprint: String, fileMtime: TimeInterval) {
+        guard let db = interactiveDB else { return }
         let now = Int64(Date().timeIntervalSince1970)
         let mtimeI = Int64(fileMtime)
         var stmt: OpaquePointer?
@@ -367,7 +444,11 @@ final class Database {
     }
 
     func clearScrollPosition(path: String) {
-        guard let db = db else { return }
+        interactiveQueue.async { [weak self] in self?._clearScrollPosition(path: path) }
+    }
+
+    private func _clearScrollPosition(path: String) {
+        guard let db = interactiveDB else { return }
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         if sqlite3_prepare_v2(db, "DELETE FROM scroll_positions WHERE path = ?;", -1, &stmt, nil) == SQLITE_OK {
@@ -460,14 +541,14 @@ final class Database {
     /// "auth" finds "authentication"). Highlighted snippets come back via the `snippet`
     /// field on each hit.
     func search(query rawQuery: String, limit: Int = 80, completion: @escaping ([SearchHit]) -> Void) {
-        queue.async { [weak self] in
+        searchQueue.async { [weak self] in
             let hits = self?._search(rawQuery: rawQuery, limit: limit) ?? []
             DispatchQueue.main.async { completion(hits) }
         }
     }
 
     private func _search(rawQuery: String, limit: Int) -> [SearchHit] {
-        guard let db = db else { return [] }
+        guard let db = searchDB else { return [] }
         let trimmed = rawQuery.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return [] }
 
@@ -527,7 +608,11 @@ final class Database {
     // MARK: - Helpers
 
     private func exec(_ sql: String) {
-        guard let db = db else { return }
+        exec(sql, on: db)
+    }
+
+    private func exec(_ sql: String, on connection: OpaquePointer?) {
+        guard let db = connection else { return }
         var err: UnsafeMutablePointer<CChar>?
         if sqlite3_exec(db, sql, nil, nil, &err) != SQLITE_OK {
             if let err {
