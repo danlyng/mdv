@@ -3091,7 +3091,7 @@ private struct MarkdownBlockRow<Content: View>: View {
         switch findHighlight {
         case .current: return .yellow.opacity(0.35)
         case .match: return .yellow.opacity(0.12)
-        case .none: return isHovered ? theme.accent.opacity(0.07) : .clear
+        case .none: return .clear
         }
     }
 
@@ -3110,18 +3110,8 @@ private struct MarkdownBlockRow<Content: View>: View {
                         .fill(theme.accent.opacity(0.18))
                 }
             }
-            .overlay(alignment: .leading) {
-                if isHovered && findHighlight == .none && !isFlashing {
-                    Rectangle()
-                        .fill(theme.accent)
-                        .frame(width: 2)
-                        .padding(.vertical, 1)
-                        .transition(.opacity)
-                }
-            }
             .animation(.easeOut(duration: 0.18), value: findHighlight)
             .animation(.easeOut(duration: 0.18), value: isFlashing)
-            .animation(.easeOut(duration: 0.12), value: isHovered)
             .contentShape(Rectangle())
             .onAppear { viewportTracker.setVisible(index, true) }
             .onDisappear {
