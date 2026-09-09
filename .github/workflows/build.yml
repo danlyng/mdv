@@ -46,8 +46,11 @@ jobs:
             ${{ runner.os }}-spm-${{ matrix.config }}-
             ${{ runner.os }}-spm-
 
+      - name: Install just
+        run: brew install just
+
       - name: Build ${{ matrix.config }}
-        run: ./build.sh ${{ matrix.config }}
+        run: just build ${{ matrix.config }}
 
       # Sanity-check that the assembled bundle has everything the app
       # needs at runtime — Info.plist, the executable, fonts, tree-

@@ -2,7 +2,7 @@
 .build/
 .swiftpm/
 
-# Assembled .app bundle (created by ./build.sh)
+# Assembled .app bundle (created by just build)
 build/
 
 # Icon scratch dir (created by `make icon`)

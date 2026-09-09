@@ -6,7 +6,7 @@
 #   make install   # copy to /Applications/, register, and symlink CLI to /usr/local/bin/mdv
 #   make help      # full target list
 #
-# Build is driven by `swift build` + ./build.sh — no Xcode IDE required.
+# Build is driven by `just build` (SwiftPM + app packaging) — no Xcode IDE required.
 
 CONFIG       := debug
 APP          := build/mdv.app
@@ -112,10 +112,12 @@ deps:
 	  exit 1; \
 	fi; \
 	echo "  ✓ Package.swift present"
-	@if [ ! -x ./build.sh ]; then \
-	  echo "  ✗ ./build.sh missing or not executable."; exit 1; \
+	@command -v just >/dev/null 2>&1 || { \
+	  echo "  ✗ just not on PATH. Install it with 'brew install just'."; exit 1; }
+	@if [ ! -f justfile ]; then \
+	  echo "  ✗ justfile missing."; exit 1; \
 	fi; \
-	echo "  ✓ build.sh present"
+	echo "  ✓ just + justfile present"
 	@if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then \
 	  echo "  ✓ sips + iconutil (for 'make icon')"; \
 	else \
@@ -124,14 +126,14 @@ deps:
 	@echo "→ Prerequisites OK."
 
 # ---------------------------------------------------------------------------
-# Build (delegates to ./build.sh, which runs `swift build` + bundles the .app)
+# Build (delegates to just build, which runs `swift build` + bundles the .app)
 # ---------------------------------------------------------------------------
 
 build: deps
-	./build.sh $(CONFIG)
+	just build $(CONFIG)
 
 release: deps
-	./build.sh release
+	just build release
 
 # ---------------------------------------------------------------------------
 # Run / install / register

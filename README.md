@@ -25,7 +25,8 @@ Fork of `mdv` that fixes performance issues caused by unnecessary blocking of th
 
 ## Installing
 
-Type `make`.
+Install [just](https://just.systems) (`brew install just`), then run `just install`.
+Use `just build` for a release build or `just build debug` for a debug build.
 
 (Or download a release from Github.)
 
