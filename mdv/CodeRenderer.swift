@@ -84,7 +84,7 @@ final class CodeRenderer {
     /// Render a fenced code block. Always returns *something* — a plain
     /// monospaced AttributedString in theme `plain` color if no grammar
     /// matches, the query fails to load, or parsing errors out.
-    func render(code: String, languageHint: String?, theme: MDVTheme) -> AttributedString {
+    func render(code: String, languageHint: String?, theme: ReaderStyle) -> AttributedString {
         let lang = SupportedLanguage.resolve(languageHint)
         let palette = theme.resolvedCodePalette
         let fontSize = round(theme.baseFontSize * 0.85 * 100) / 100
@@ -158,7 +158,7 @@ final class CodeRenderer {
 
     private func plainAttributedString(
         code: String,
-        theme: MDVTheme,
+        theme: ReaderStyle,
         palette: CodePalette,
         fontSize: CGFloat
     ) -> AttributedString {
@@ -173,7 +173,7 @@ final class CodeRenderer {
     private func highlight(
         code: String,
         language: SupportedLanguage,
-        theme: MDVTheme,
+        theme: ReaderStyle,
         palette: CodePalette,
         fontSize: CGFloat
     ) -> AttributedString {
@@ -216,7 +216,7 @@ final class CodeRenderer {
         return AttributedString(nsAttr)
     }
 
-    private func codeFont(for theme: MDVTheme, size: CGFloat) -> NSFont {
+    private func codeFont(for theme: ReaderStyle, size: CGFloat) -> NSFont {
         guard let fontName = theme.codeFontName else {
             return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
         }
@@ -246,7 +246,7 @@ final class CodeRenderer {
 /// MarkdownUI calls this synchronously while building the view tree;
 /// `CodeRenderer` is fast enough to handle that without bouncing async.
 struct MDVCodeSyntaxHighlighter: CodeSyntaxHighlighter {
-    let theme: MDVTheme
+    let theme: ReaderStyle
 
     func highlightCode(_ content: String, language: String?) -> Text {
         let attr = CodeRenderer.shared.render(code: content, languageHint: language, theme: theme)
@@ -255,7 +255,7 @@ struct MDVCodeSyntaxHighlighter: CodeSyntaxHighlighter {
 }
 
 extension CodeSyntaxHighlighter where Self == MDVCodeSyntaxHighlighter {
-    static func mdv(theme: MDVTheme) -> Self {
+    static func mdv(theme: ReaderStyle) -> Self {
         MDVCodeSyntaxHighlighter(theme: theme)
     }
 }
@@ -272,7 +272,7 @@ extension CodeSyntaxHighlighter where Self == MDVCodeSyntaxHighlighter {
 ///   it out for soft-wrapped layout.
 struct CodeBlockChrome: View {
     let configuration: CodeBlockConfiguration
-    let theme: MDVTheme
+    let theme: ReaderStyle
 
     @State private var hovering = false
     @State private var wrap = false

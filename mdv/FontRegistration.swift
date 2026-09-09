@@ -7,10 +7,10 @@ import CoreText
 /// `mdv.app/Contents/Resources/` and disappear when the app exits.
 enum FontRegistration {
     /// File names and formats of the bundled fonts.
-    /// Alegreya: six weights for the Sevilla reading theme.
-    /// OpenDyslexic: four weights for the Dyslexia themes — the FOSS face
+    /// Alegreya: six weights for reader font selection.
+    /// OpenDyslexic: four weights for the Dyslexia appearance — the FOSS face
     /// purpose-built for dyslexic readability (weighted glyph bottoms).
-    /// Besley: six weights for the Solarium reading themes — Owen Earl's
+    /// Besley: six weights for the Solarium reading appearance — Owen Earl's
     /// slab-serif revival (Indestructible Type, OFL), tuned for sustained
     /// screen reading.
     /// Atkinson Hyperlegible Next + Mono: one variable TTF apiece for Legible.
@@ -50,12 +50,12 @@ enum FontRegistration {
             }
         }
 
-        // Resolve the Dyslexia themes' body family while we're already in App.init
+        // Resolve the Dyslexia appearance' body family while we're already in App.init
         // on the main thread, AppKit is up, and the bundled OpenDyslexic has just
         // been registered. Doing this here (instead of from a `static let` lazy
-        // initializer that fires on first MDVTheme access) was a stability fix:
+        // initializer that fires on first ReaderStyle access) was a stability fix:
         // on macOS 14.4 the lazy-static-let path triggered a Swift runtime
-        // EXC_BREAKPOINT inside ThemeManager.init when MDVTheme.standardErin
+        // EXC_BREAKPOINT inside AppearancePreferences.init when ReaderStyle.standardErin
         // was constructed for the first time. Resolving up-front avoids that.
         let families = NSFontManager.shared.availableFontFamilies
         for candidate in ["Dyslexie", "Dyslexie LT", "Dyslexie Regular"] {
@@ -67,13 +67,13 @@ enum FontRegistration {
         // Fallback already in place from the property's default value.
     }
 
-    /// Family name to use for the Standard Erin themes' body text. Prefers
+    /// Family name to use for the Standard Erin appearance' body text. Prefers
     /// Dyslexie (Christian Boer's commercial face) when the user has it
     /// installed system-wide via Font Book; falls back to bundled OpenDyslexic.
     /// Both faces share the weighted-bottom design and have effectively the
-    /// same measure and cap height, so the rest of the theme works for either.
+    /// same measure and cap height, so the rest of the typography works for either.
     /// Set in `registerBundledFonts()` — App.init calls that before any
-    /// MDVTheme accesses this, so by the time the theme constructs the value
+    /// ReaderStyle accesses this, so before the reader style constructs the value
     /// is final.
     static private(set) var dyslexiaBodyFamily: String = "OpenDyslexic"
 

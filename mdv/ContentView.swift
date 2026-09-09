@@ -186,7 +186,7 @@ struct NavSnapshot: Equatable {
 struct ContentView: View {
     @EnvironmentObject var history: HistoryManager
     @EnvironmentObject var bookmarks: BookmarksManager
-    @EnvironmentObject var themes: ThemeManager
+    @EnvironmentObject var appearance: AppearancePreferences
     let initialURL: URL?
 
     init(initialURL: URL? = nil) {
@@ -235,9 +235,7 @@ struct ContentView: View {
     // External editor (Edit button in toolbar)
     @AppStorage("mdv_editor_app_path") private var editorAppPath: String = ""
 
-    /// User preference for SmartyPants-style typography. Default on. The
-    /// effective state is gated by the current theme's
-    /// `smartTypographyAllowed` flag — see `smartTypographyEnabled`.
+    /// User preference for SmartyPants-style typography. Default on.
     @AppStorage("mdv_smart_typography") private var userSmartTypography: Bool = true
 
     /// Whether `http(s)` images in markdown are fetched. Default off — a
@@ -352,7 +350,7 @@ struct ContentView: View {
         var id: Int { blockIndex }
     }
 
-    // Zoom HUD: shown for ~0.9s whenever themes.fontScale changes,
+    // Zoom HUD: shown for ~0.9s whenever appearance.fontScale changes,
     // dismissed via a debounced DispatchWorkItem so repeated ⌘= taps
     // keep the HUD visible without flicker.
     @State private var zoomHUDVisible = false
@@ -453,19 +451,19 @@ struct ContentView: View {
             // and behind every pane. The pane backgrounds paint over this
             // for the rest of the window, so all that's left visible from
             // this layer is the strip behind the unified title-bar/toolbar.
-            themes.current.background
+            appearance.current.background
                 .ignoresSafeArea()
             layoutBody
         }
         .toolbarBackground(.hidden, for: .windowToolbar)
-        .toolbarColorScheme(themes.current.isDark ? .dark : .light, for: .windowToolbar)
-        .preferredColorScheme(themes.current.isDark ? .dark : .light)
+        .toolbarColorScheme(appearance.current.isDark ? .dark : .light, for: .windowToolbar)
+        .preferredColorScheme(appearance.current.isDark ? .dark : .light)
         .environment(\.openURL, OpenURLAction { url in handleLinkClick(url) })
         .background(WindowAccessor { window in
             hostWindow.value = window
             applyThemeToWindow(window)
         })
-        .onChange(of: themes.current.id) { _ in
+        .onChange(of: appearance.current.id) { _ in
             if let window = hostWindow.value { applyThemeToWindow(window) }
         }
         .onChange(of: selectedEntry) { _ in
@@ -722,7 +720,7 @@ struct ContentView: View {
     /// - `appearance` so the traffic-light buttons and any remaining
     ///   system-tinted chrome flip with the theme's light/dark preference
     private func applyThemeToWindow(_ window: NSWindow) {
-        let theme = themes.current
+        let theme = appearance.current
         let bg = NSColor(theme.background)
 
         window.styleMask.insert(.fullSizeContentView)
@@ -762,7 +760,7 @@ struct ContentView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .textCase(.uppercase)
                     .tracking(0.6)
-                    .foregroundStyle(themes.current.tertiaryText)
+                    .foregroundStyle(appearance.current.tertiaryText)
                 Spacer()
                 if !globalSearchVisible {
                     Button {
@@ -775,7 +773,7 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(themes.current.tertiaryText)
+                            .foregroundStyle(appearance.current.tertiaryText)
                             .frame(width: 18, height: 18)
                             .contentShape(Rectangle())
                     }
@@ -803,9 +801,9 @@ struct ContentView: View {
                 historyList
             }
         }
-        .background(themes.current.secondaryBackground)
-        .environment(\.colorScheme, themes.current.isDark ? .dark : .light)
-        .tint(themes.current.accent)
+        .background(appearance.current.secondaryBackground)
+        .environment(\.colorScheme, appearance.current.isDark ? .dark : .light)
+        .tint(appearance.current.accent)
     }
 
     private func closeSidebarSearch() {
@@ -851,11 +849,11 @@ struct ContentView: View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(themes.current.secondaryText)
+                .foregroundStyle(appearance.current.secondaryText)
             TextField("Search history", text: $globalQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
-                .foregroundStyle(themes.current.text)
+                .foregroundStyle(appearance.current.text)
                 .focused($globalSearchFocused)
                 .onSubmit {
                     if let first = globalHits.first { openHit(first) }
@@ -866,7 +864,7 @@ struct ContentView: View {
             Button(action: closeSidebarSearch) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 12))
-                    .foregroundStyle(themes.current.tertiaryText)
+                    .foregroundStyle(appearance.current.tertiaryText)
             }
             .buttonStyle(.plain)
             .help("Close (esc)")
@@ -875,11 +873,11 @@ struct ContentView: View {
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(themes.current.text.opacity(globalSearchFocused ? 0.10 : 0.06))
+                .fill(appearance.current.text.opacity(globalSearchFocused ? 0.10 : 0.06))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(globalSearchFocused ? themes.current.accent.opacity(0.5) : Color.clear, lineWidth: 1)
+                .stroke(globalSearchFocused ? appearance.current.accent.opacity(0.5) : Color.clear, lineWidth: 1)
         )
         .animation(.easeOut(duration: 0.12), value: globalSearchFocused)
         .onChange(of: globalQuery) { _ in runGlobalSearch() }
@@ -1088,17 +1086,17 @@ struct ContentView: View {
         HStack(spacing: 8) {
             Image(systemName: "doc.text")
                 .font(.system(size: 13))
-                .foregroundStyle(themes.current.secondaryText)
+                .foregroundStyle(appearance.current.secondaryText)
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 1) {
                 Text(entry.filename)
                     .font(.system(size: 13))
-                    .foregroundStyle(themes.current.text)
+                    .foregroundStyle(appearance.current.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text(prettyPath(entry.path))
                     .font(.system(size: 11))
-                    .foregroundStyle(themes.current.secondaryText)
+                    .foregroundStyle(appearance.current.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.head)
             }
@@ -1136,7 +1134,7 @@ struct ContentView: View {
         return path
     }
 
-    // MARK: - Theme Menu (toolbar)
+    // MARK: - Toolbar
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
@@ -1147,7 +1145,6 @@ struct ContentView: View {
             .help("Open file (⌘O)")
         }
         ToolbarItem(placement: .primaryAction) { editButton }
-        ToolbarItem(placement: .primaryAction) { themeMenu }
         ToolbarItem(placement: .primaryAction) {
             Button {
                 addBookmarkAtCurrentSpot()
@@ -1169,44 +1166,6 @@ struct ContentView: View {
             .help("Toggle Inspector (⌥⌘0)")
             .keyboardShortcut("0", modifiers: [.command, .option])
         }
-    }
-
-    /// Toolbar pop-up menu for switching the document theme. Shows a paintpalette
-    /// icon (no label) so it stays visually unobtrusive next to the other toolbar
-    /// glyphs; the popup itself shows full theme names with a checkmark on the
-    /// active one. Selection persists via ThemeManager (@AppStorage).
-    private var themeMenu: some View {
-        Menu {
-            // Toggle inside a Menu renders as a native macOS checked menu
-            // item (system-drawn checkmark, proper indentation for
-            // unselected siblings). The setter ignores `false` because
-            // you don't "uncheck" a theme — picking a different one is
-            // how you switch.
-            Toggle(ThemeManager.systemDisplayName, isOn: Binding(
-                get: { themes.selectedID == ThemeManager.systemID },
-                set: { picked in if picked { themes.setSelection(ThemeManager.systemID) } }
-            ))
-            Divider()
-            ForEach(MDVTheme.all) { theme in
-                Toggle(theme.name, isOn: Binding(
-                    get: { themes.selectedID == theme.id },
-                    set: { picked in if picked { themes.set(theme) } }
-                ))
-            }
-        } label: {
-            Image(systemName: "paintpalette")
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help(themeMenuHelpText)
-    }
-
-    private var themeMenuHelpText: String {
-        if themes.selectedID == ThemeManager.systemID {
-            return "Theme: System — \(themes.current.name)"
-        }
-        return "Theme: \(themes.current.name)"
     }
 
     // MARK: - External editor
@@ -1291,7 +1250,7 @@ struct ContentView: View {
                 .frame(width: 8)
                 .contentShape(Rectangle())
             Rectangle()
-                .fill(dragHandleHovered ? themes.current.accent.opacity(0.5) : themes.current.divider)
+                .fill(dragHandleHovered ? appearance.current.accent.opacity(0.5) : appearance.current.divider)
                 .frame(width: dragHandleHovered ? 2 : 1)
                 .animation(.easeInOut(duration: 0.15), value: dragHandleHovered)
 
@@ -1332,7 +1291,7 @@ struct ContentView: View {
                 .frame(width: 6)
                 .contentShape(Rectangle())
             Rectangle()
-                .fill(edgeGutterHovered ? themes.current.accent.opacity(0.5) : Color.clear)
+                .fill(edgeGutterHovered ? appearance.current.accent.opacity(0.5) : Color.clear)
                 .frame(width: edgeGutterHovered ? 2 : 1)
                 .animation(.easeInOut(duration: 0.15), value: edgeGutterHovered)
 
@@ -1358,14 +1317,14 @@ struct ContentView: View {
         Button(action: action) {
             Image(systemName: direction == .left ? "chevron.left" : "chevron.right")
                 .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(themes.current.text.opacity(0.55))
+                .foregroundStyle(appearance.current.text.opacity(0.55))
                 .frame(width: 16, height: 22)
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(themes.current.background.opacity(0.85))
+                        .fill(appearance.current.background.opacity(0.85))
                         .overlay(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .stroke(themes.current.divider, lineWidth: 0.5)
+                                .stroke(appearance.current.divider, lineWidth: 0.5)
                         )
                 )
         }
@@ -1404,7 +1363,7 @@ struct ContentView: View {
                                     isHeading: isHeadingBlock(idx),
                                     findHighlight: blockFindHighlight(forBlock: idx),
                                     isFlashing: flashingBlocks.contains(idx),
-                                    theme: themes.current,
+                                    theme: appearance.current,
                                     viewportTracker: viewportTracker,
                                     onHeadingTap: { copySection(headingAt: idx) }
                                 ) {
@@ -1413,17 +1372,17 @@ struct ContentView: View {
                                 .id("block-\(idx)")
                             }
                         }
-                        .markdownTheme(themes.resolvedMarkdownTheme())
-                        .markdownCodeSyntaxHighlighter(.mdv(theme: themes.current))
+                        .markdownTheme(appearance.resolvedMarkdownTheme())
+                        .markdownCodeSyntaxHighlighter(.mdv(theme: appearance.current))
                         .markdownImageProvider(LocalImageProvider(
                             baseURL: currentDocumentDirectory,
                             loadRemoteImages: loadRemoteImages
                         ))
-                        .padding(.horizontal, themes.current.articleHorizontalPadding)
+                        .padding(.horizontal, appearance.current.articleHorizontalPadding)
                         .padding(.vertical, 28)
-                        .frame(maxWidth: themes.current.articleMaxWidth ?? .infinity, alignment: .leading)
+                        .frame(maxWidth: appearance.current.articleMaxWidth ?? .infinity, alignment: .leading)
                         .frame(maxWidth: .infinity,
-                               alignment: themes.current.articleMaxWidth == nil ? .leading : .center)
+                               alignment: appearance.current.articleMaxWidth == nil ? .leading : .center)
                     }
                     .onChange(of: currentMatchIndex) { _ in
                         scrollToCurrentMatch(proxy: proxy)
@@ -1451,8 +1410,8 @@ struct ContentView: View {
                 }
             }
         }
-        .background(themes.current.background)
-        .environment(\.colorScheme, themes.current.isDark ? .dark : .light)
+        .background(appearance.current.background)
+        .environment(\.colorScheme, appearance.current.isDark ? .dark : .light)
         .overlay(alignment: .topTrailing) {
             if !isSearching {
                 Button {
@@ -1460,13 +1419,13 @@ struct ContentView: View {
                 } label: {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(themes.current.secondaryText)
+                        .foregroundStyle(appearance.current.secondaryText)
                         .frame(width: 28, height: 28)
                         .background(
-                            Circle().fill(themes.current.secondaryBackground)
+                            Circle().fill(appearance.current.secondaryBackground)
                         )
                         .overlay(
-                            Circle().stroke(themes.current.border, lineWidth: 0.5)
+                            Circle().stroke(appearance.current.border, lineWidth: 0.5)
                         )
                 }
                 .buttonStyle(.plain)
@@ -1490,7 +1449,7 @@ struct ContentView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
         }
-        .onChange(of: themes.fontScale) { _ in showZoomHUD() }
+        .onChange(of: appearance.fontScale) { _ in showZoomHUD() }
         .animation(.easeOut(duration: 0.20), value: isSearching)
         .animation(.easeOut(duration: 0.18), value: zoomHUDVisible)
     }
@@ -1499,22 +1458,22 @@ struct ContentView: View {
     /// the content pane, fades in on zoom change, fades out ~0.9s after
     /// the last change.
     private var zoomHUD: some View {
-        let pct = Int((themes.fontScale * 100).rounded())
+        let pct = Int((appearance.fontScale * 100).rounded())
         return Text("\(pct)%")
             .font(.system(size: 36, weight: .semibold, design: .rounded))
-            .foregroundStyle(themes.current.text)
+            .foregroundStyle(appearance.current.text)
             .monospacedDigit()
             .padding(.horizontal, 28)
             .padding(.vertical, 18)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(themes.current.secondaryBackground.opacity(0.92))
+                    .fill(appearance.current.secondaryBackground.opacity(0.92))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(themes.current.border, lineWidth: 0.5)
+                    .stroke(appearance.current.border, lineWidth: 0.5)
             )
-            .shadow(color: .black.opacity(themes.current.isDark ? 0.45 : 0.18), radius: 14, y: 4)
+            .shadow(color: .black.opacity(appearance.current.isDark ? 0.45 : 0.18), radius: 14, y: 4)
             .allowsHitTesting(false)
     }
 
@@ -1606,9 +1565,9 @@ struct ContentView: View {
                 }
             }
         }
-        .background(themes.current.secondaryBackground)
-        .environment(\.colorScheme, themes.current.isDark ? .dark : .light)
-        .tint(themes.current.accent)
+        .background(appearance.current.secondaryBackground)
+        .environment(\.colorScheme, appearance.current.isDark ? .dark : .light)
+        .tint(appearance.current.accent)
     }
 
     private func clampedBookmarksHeight(total: CGFloat) -> CGFloat {
@@ -1627,7 +1586,7 @@ struct ContentView: View {
                 .frame(height: 12)
                 .contentShape(Rectangle())
             Rectangle()
-                .fill(bookmarksDividerHovered ? themes.current.accent.opacity(0.5) : themes.current.divider)
+                .fill(bookmarksDividerHovered ? appearance.current.accent.opacity(0.5) : appearance.current.divider)
                 .frame(height: bookmarksDividerHovered ? 2 : 1)
                 .animation(.easeInOut(duration: 0.15), value: bookmarksDividerHovered)
         }
@@ -1658,7 +1617,7 @@ struct ContentView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .textCase(.uppercase)
                     .tracking(0.6)
-                    .foregroundStyle(themes.current.tertiaryText)
+                    .foregroundStyle(appearance.current.tertiaryText)
                 Spacer()
                 if !tocSearchVisible {
                     Button {
@@ -1674,7 +1633,7 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(themes.current.tertiaryText)
+                            .foregroundStyle(appearance.current.tertiaryText)
                             .frame(width: 18, height: 18)
                             .contentShape(Rectangle())
                     }
@@ -1699,10 +1658,10 @@ struct ContentView: View {
                     Spacer()
                     Image(systemName: "list.bullet.indent")
                         .font(.system(size: 24, weight: .light))
-                        .foregroundStyle(themes.current.tertiaryText)
+                        .foregroundStyle(appearance.current.tertiaryText)
                     Text("No headings")
                         .font(.system(size: 12))
-                        .foregroundStyle(themes.current.secondaryText)
+                        .foregroundStyle(appearance.current.secondaryText)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1711,7 +1670,7 @@ struct ContentView: View {
                     Spacer()
                     Text("No matches")
                         .font(.system(size: 12))
-                        .foregroundStyle(themes.current.secondaryText)
+                        .foregroundStyle(appearance.current.secondaryText)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1733,17 +1692,17 @@ struct ContentView: View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(themes.current.secondaryText)
+                .foregroundStyle(appearance.current.secondaryText)
             TextField("Filter headings", text: $tocSearchQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
-                .foregroundStyle(themes.current.text)
+                .foregroundStyle(appearance.current.text)
                 .focused($tocSearchFocused)
                 .onExitCommand { closeTocSearch() }
             Button(action: closeTocSearch) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 11))
-                    .foregroundStyle(themes.current.tertiaryText)
+                    .foregroundStyle(appearance.current.tertiaryText)
             }
             .buttonStyle(.plain)
             .help("Close (esc)")
@@ -1752,11 +1711,11 @@ struct ContentView: View {
         .padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(themes.current.text.opacity(tocSearchFocused ? 0.10 : 0.06))
+                .fill(appearance.current.text.opacity(tocSearchFocused ? 0.10 : 0.06))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(tocSearchFocused ? themes.current.accent.opacity(0.5) : Color.clear, lineWidth: 1)
+                .stroke(tocSearchFocused ? appearance.current.accent.opacity(0.5) : Color.clear, lineWidth: 1)
         )
     }
 
@@ -1774,23 +1733,23 @@ struct ContentView: View {
         HStack(spacing: 6) {
             Image(systemName: bookmarksExpandedRaw ? "chevron.down" : "chevron.right")
                 .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(themes.current.tertiaryText)
+                .foregroundStyle(appearance.current.tertiaryText)
                 .frame(width: 10)
             Text("Bookmarks")
                 .font(.system(size: 11, weight: .semibold))
                 .textCase(.uppercase)
                 .tracking(0.6)
-                .foregroundStyle(themes.current.tertiaryText)
+                .foregroundStyle(appearance.current.tertiaryText)
             Spacer()
             if !bookmarks.bookmarks.isEmpty {
                 Text("\(bookmarks.bookmarks.count)")
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(themes.current.tertiaryText)
+                    .foregroundStyle(appearance.current.tertiaryText)
                     .monospacedDigit()
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(
-                        Capsule().fill(themes.current.text.opacity(0.06))
+                        Capsule().fill(appearance.current.text.opacity(0.06))
                     )
             }
         }
@@ -2037,7 +1996,7 @@ struct ContentView: View {
     private func tocRow(_ heading: TOCHeading) -> some View {
         let isCurrent = tocSelectedBlock == heading.blockIndex
         let leadingIndent: CGFloat = CGFloat(heading.level - 1) * 14
-        let theme = themes.current
+        let theme = appearance.current
         let foreground: Color = {
             if isCurrent { return theme.background }
             return heading.level == 1 ? theme.text : theme.secondaryText
@@ -2163,10 +2122,8 @@ struct ContentView: View {
     }
 
     /// Whether to apply SmartyPants-style typography on the next render.
-    /// Honors both the user's preference and the active theme's opt-out
-    /// (Phosphor and Standard Erin Light/Dark force this off).
     private var smartTypographyEnabled: Bool {
-        userSmartTypography && themes.current.smartTypographyAllowed
+        userSmartTypography
     }
 
     /// Directory the currently-loaded markdown file lives in. Relative
@@ -2366,7 +2323,7 @@ struct ContentView: View {
     }
 
     private func highlightedAttributedString(for block: String, idx: Int) -> AttributedString {
-        let theme = themes.current
+        let theme = appearance.current
         let isCurrentBlock = matches.indices.contains(currentMatchIndex)
                           && matches[currentMatchIndex].blockIndex == idx
 
@@ -2553,7 +2510,7 @@ struct ContentView: View {
         let view = ContentView(initialURL: url)
             .environmentObject(history)
             .environmentObject(bookmarks)
-            .environmentObject(themes)
+            .environmentObject(appearance)
             .frame(minWidth: 760, minHeight: 520)
         let hosting = NSHostingController(rootView: view)
         let window = NSWindow(contentViewController: hosting)
@@ -3060,7 +3017,7 @@ private struct MarkdownBlockRow<Content: View>: View {
     let isHeading: Bool
     let findHighlight: BlockFindHighlight
     let isFlashing: Bool
-    let theme: MDVTheme
+    let theme: ReaderStyle
     let viewportTracker: DocumentViewportTracker
     let onHeadingTap: () -> Void
     let content: Content
@@ -3072,7 +3029,7 @@ private struct MarkdownBlockRow<Content: View>: View {
         isHeading: Bool,
         findHighlight: BlockFindHighlight,
         isFlashing: Bool,
-        theme: MDVTheme,
+        theme: ReaderStyle,
         viewportTracker: DocumentViewportTracker,
         onHeadingTap: @escaping () -> Void,
         @ViewBuilder content: () -> Content

@@ -22,7 +22,7 @@ enum MermaidRenderStyle: String, CaseIterable, Hashable, Identifiable {
         }
     }
 
-    func diagramTheme(for theme: MDVTheme) -> DiagramTheme {
+    func diagramTheme(for theme: ReaderStyle) -> DiagramTheme {
         switch self {
         case .document:
             return theme.mermaidDiagramTheme
@@ -41,7 +41,7 @@ enum MermaidRenderStyle: String, CaseIterable, Hashable, Identifiable {
 struct MermaidCodeBlockChrome: View {
     let content: String
     let displayLanguage: String
-    let theme: MDVTheme
+    let theme: ReaderStyle
     let palette: CodePalette
 
     @State private var hovering = false
@@ -262,7 +262,7 @@ struct MermaidCodeBlockChrome: View {
 
 struct MDVMermaidDiagramView: View {
     let source: String
-    let theme: MDVTheme
+    let theme: ReaderStyle
     let style: MermaidRenderStyle
 
     @State private var image: NSImage?
@@ -360,7 +360,7 @@ struct MDVMermaidRenderKey: Hashable {
     let style: MermaidRenderStyle
     let scale: CGFloat
 
-    init(source: String, theme: MDVTheme, style: MermaidRenderStyle) {
+    init(source: String, theme: ReaderStyle, style: MermaidRenderStyle) {
         self.sourceHash = source.hashValue
         self.sourceLength = source.count
         self.themeID = theme.id
@@ -384,7 +384,7 @@ actor MDVMermaidImageCache {
     }()
     private var inFlight: [NSString: Task<SendableMermaidImage, Never>] = [:]
 
-    func image(source: String, theme: MDVTheme, style: MermaidRenderStyle, key: MDVMermaidRenderKey) async -> NSImage? {
+    func image(source: String, theme: ReaderStyle, style: MermaidRenderStyle, key: MDVMermaidRenderKey) async -> NSImage? {
         if let cached = entries.object(forKey: key.cacheID) { return cached.image }
         let cacheID = key.cacheID
         let renderTask: Task<SendableMermaidImage, Never>
@@ -425,7 +425,7 @@ private struct SendableMermaidImage: @unchecked Sendable {
 }
 
 enum MDVMermaidImage {
-    static func exportPNG(source: String, theme: MDVTheme, style: MermaidRenderStyle) {
+    static func exportPNG(source: String, theme: ReaderStyle, style: MermaidRenderStyle) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "mermaid-diagram.png"
@@ -451,7 +451,7 @@ enum MDVMermaidImage {
 
 private struct MermaidFallbackView: View {
     let source: String
-    let theme: MDVTheme
+    let theme: ReaderStyle
 
     private var sourceFont: Font {
         let size = max(theme.baseFontSize * 0.82, 11)
@@ -514,7 +514,7 @@ private extension NSImage {
     }
 }
 
-private extension MDVTheme {
+private extension ReaderStyle {
     var mermaidDiagramTheme: DiagramTheme {
         let backgroundColor = nsColor(for: resolvedCodePalette.background ?? secondaryBackground, fallbackRGBA: isDark ? 0x252D40FF : 0xF6F8FAFF)
         let foregroundColor = nsColor(for: text, fallbackRGBA: isDark ? 0xC9D1D9FF : 0x24292FFF)

@@ -5,13 +5,10 @@ import AppKit
 struct mdvApp: App {
     @StateObject private var history = HistoryManager()
     @StateObject private var bookmarks = BookmarksManager()
-    @StateObject private var themes = ThemeManager()
+    @StateObject private var appearance = AppearancePreferences()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     /// User preference: SmartyPants-style typography on prose. Default on.
-    /// Effective state is `userSmartTypography && themes.current.smartTypographyAllowed`
-    /// — themes whose aesthetic or audience argues against curling
-    /// punctuation (Phosphor, Standard Erin) ignore the preference.
     @AppStorage("mdv_smart_typography") private var userSmartTypography: Bool = true
 
     /// Persistent toggle for fetching remote (`http(s)`) images. Default
@@ -38,7 +35,7 @@ struct mdvApp: App {
             ContentView()
                 .environmentObject(history)
                 .environmentObject(bookmarks)
-                .environmentObject(themes)
+                .environmentObject(appearance)
                 .frame(minWidth: 760, minHeight: 520)
         }
         .defaultSize(width: 1080, height: 720)
@@ -94,42 +91,28 @@ struct mdvApp: App {
                 }
                 .keyboardShortcut(.rightArrow, modifiers: .command)
             }
-            // View menu addition: Smart Typography toggle. Sits in the
-            // SwiftUI-generated View menu (CommandGroup(after: .toolbar)).
-            // The toggle persists user intent; the *effective* state is
-            // ANDed with the current theme's `smartTypographyAllowed`
-            // flag. When the active theme blocks smart typography we
-            // disable the menu item and append "(off for this theme)"
-            // so the user understands why their preference isn't taking
-            // effect — instead of silently ignoring it.
             CommandGroup(after: .toolbar) {
                 Button(sidebarCollapsed ? "Show Sidebar" : "Hide Sidebar") {
                     NotificationCenter.default.post(name: .toggleSidebar, object: nil)
                 }
                 .keyboardShortcut("s", modifiers: [.command, .control])
                 Divider()
-                // Zoom: scales body type via ThemeManager.fontScale.
+                // Zoom: scales body type via AppearancePreferences.fontScale.
                 // Headings are em-relative so they scale with body. ⌘= is
                 // the macOS-standard "zoom in" binding (same physical key
                 // as ⌘+ — shift is irrelevant under .command). ⌘0 is
                 // already taken by Jump-to-Placeholder, so Actual Size
                 // gets a menu item only.
-                Button("Zoom In") { themes.zoomIn() }
+                Button("Zoom In") { appearance.zoomIn() }
                     .keyboardShortcut("=", modifiers: .command)
-                    .disabled(themes.fontScale >= ThemeManager.fontScaleMax)
-                Button("Zoom Out") { themes.zoomOut() }
+                    .disabled(appearance.fontScale >= AppearancePreferences.fontScaleMax)
+                Button("Zoom Out") { appearance.zoomOut() }
                     .keyboardShortcut("-", modifiers: .command)
-                    .disabled(themes.fontScale <= ThemeManager.fontScaleMin)
-                Button("Actual Size") { themes.resetZoom() }
-                    .disabled(themes.fontScale == 1.0)
+                    .disabled(appearance.fontScale <= AppearancePreferences.fontScaleMin)
+                Button("Actual Size") { appearance.resetZoom() }
+                    .disabled(appearance.fontScale == 1.0)
                 Divider()
-                Toggle(
-                    themes.current.smartTypographyAllowed
-                        ? "Smart Typography"
-                        : "Smart Typography (off for this theme)",
-                    isOn: $userSmartTypography
-                )
-                .disabled(!themes.current.smartTypographyAllowed)
+                Toggle("Smart Typography", isOn: $userSmartTypography)
                 // Looked up by title from `LocalImageProvider.revealRemoteImagesMenuItem`,
                 // so don't change the visible string without updating that match.
                 Toggle("Load Remote Images", isOn: $loadRemoteImages)
@@ -173,6 +156,11 @@ struct mdvApp: App {
                     .disabled(bookmark == nil)
                 }
             }
+        }
+
+        Settings {
+            ReaderPreferencesView()
+                .environmentObject(appearance)
         }
     }
 
