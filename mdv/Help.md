@@ -4,9 +4,10 @@ A "totally solved problem in computer science" rendered into a window. Here is w
 
 ## Opening files
 
-- **⌘O** opens a file. **⌘⇧O** opens one in a new window.
+- **⌘O** opens a file or folder. **⌘⇧O** opens one in a new window.
 - Drop a `.md` (or `.markdown`, or `.mdown`) onto the icon — works.
-- Drop a *directory* onto the icon — picks `README.md` if it finds one, otherwise the alphabetically-first markdown, and seeds the rest into history as siblings.
+- Open or drop a *directory* to browse it in the upper sidebar without opening a document. Expand folders and select a Markdown or text file to read it. Opening a file shows its parent folder in the tree.
+- The lower sidebar holds your history, separated from the folder tree by a draggable divider. Browsing a folder does not add its files to history.
 - Run `mdv FILE` from the terminal once you have installed the CLI. Hit **mdv → Install Command Line Tool…** to drop the symlink into `/usr/local/bin`. Yes, it asks for your password. No, it is not phoning home.
 
 ## Moving around

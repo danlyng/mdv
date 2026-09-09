@@ -137,38 +137,30 @@ private final class DocumentSearchCoordinator {
     }
 }
 
+/// Resolves file metadata away from the main thread. A later open request
+/// cancels the previous one before it can change the window's location.
 @MainActor
-private final class DirectoryLoadCoordinator {
-    private var generation = 0
+private final class OpenLocationCoordinator {
     private var task: Task<Void, Never>?
 
-    func scan(url: URL, completion: @escaping ([URL]) -> Void) {
-        generation &+= 1
-        let expectedGeneration = generation
+    func open(url: URL, completion: @escaping (URL, Bool) -> Void) {
         task?.cancel()
         task = Task {
-            let files = await Task.detached(priority: .userInitiated) {
-                let exts: Set<String> = ["md", "markdown", "mdown"]
-                let fm = FileManager.default
-                guard let contents = try? fm.contentsOfDirectory(
-                    at: url,
-                    includingPropertiesForKeys: [.isReadableKey],
-                    options: [.skipsHiddenFiles]
-                ) else { return [URL]() }
-                return contents
-                    .filter { exts.contains($0.pathExtension.lowercased()) }
-                    .filter { fm.isReadableFile(atPath: $0.path) }
-                    .sorted {
-                        $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending
-                    }
+            let location = await Task.detached(priority: .userInitiated) { () -> (URL, Bool)? in
+                let url = url.standardizedFileURL
+                guard url.isFileURL,
+                      let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isReadableKey]),
+                      values.isReadable == true else { return nil }
+                let isDirectory = values.isDirectory == true
+                guard isDirectory || FolderItem.isDocument(url) else { return nil }
+                return (url, isDirectory)
             }.value
-            guard !Task.isCancelled, expectedGeneration == generation else { return }
-            completion(files)
+            guard !Task.isCancelled, let location else { return }
+            completion(location.0, location.1)
         }
     }
 
     func cancel() {
-        generation &+= 1
         task?.cancel()
         task = nil
     }
@@ -207,21 +199,14 @@ struct ContentView: View {
     @State private var document: ParsedDocument = .empty
     private var rawMarkdown: String { document.raw }
     @State private var documentLoader = DocumentLoadCoordinator()
-    @State private var directoryLoader = DirectoryLoadCoordinator()
+    @State private var locationLoader = OpenLocationCoordinator()
+    @State private var currentFolder: URL?
     @State private var hostWindow = WeakWindowBox()
-    @State private var sidebarWidth: CGFloat = 240
-    @State private var dragHandleHovered = false
-    @State private var sidebarDragStartWidth: CGFloat?
 
     /// Sidebar collapse state. Defaults to false (sidebar open) on first
     /// launch; persists via @AppStorage so the user's choice survives
-    /// quits. Toggled via View → Hide Sidebar (⌃⌘S), the hover-revealed
-    /// chevron button on the drag handle, or the matching expand chevron
-    /// in the left edge gutter when collapsed.
+    /// quits. Toggled via View → Hide Sidebar (⌃⌘S).
     @AppStorage("mdv_sidebar_collapsed") private var sidebarCollapsed: Bool = false
-    /// Tracks hover on the collapsed-state edge gutter so the expand
-    /// chevron only reveals when the mouse approaches the left edge.
-    @State private var edgeGutterHovered = false
 
     // TOC + Bookmarks (right inspector)
     @AppStorage("mdv_inspector_visible") private var inspectorVisible: Bool = false
@@ -442,29 +427,20 @@ struct ContentView: View {
     }
 
 
+    private let defaultSidebarWidth: CGFloat = 240
     private let minSidebarWidth: CGFloat = 180
     private let maxSidebarWidth: CGFloat = 400
 
     var body: some View {
-        ZStack {
-            // Solid theme color extending under the (transparent) title bar
-            // and behind every pane. The pane backgrounds paint over this
-            // for the rest of the window, so all that's left visible from
-            // this layer is the strip behind the unified title-bar/toolbar.
-            appearance.current.background
-                .ignoresSafeArea()
-            layoutBody
-        }
-        .toolbarBackground(.hidden, for: .windowToolbar)
-        .toolbarColorScheme(appearance.current.isDark ? .dark : .light, for: .windowToolbar)
+        layoutBody
         .preferredColorScheme(appearance.current.isDark ? .dark : .light)
         .environment(\.openURL, OpenURLAction { url in handleLinkClick(url) })
         .background(WindowAccessor { window in
             hostWindow.value = window
-            applyThemeToWindow(window)
+            applyAppearanceToWindow(window)
         })
         .onChange(of: appearance.current.id) { _ in
-            if let window = hostWindow.value { applyThemeToWindow(window) }
+            if let window = hostWindow.value { applyAppearanceToWindow(window) }
         }
         .onChange(of: selectedEntry) { _ in
             // Cross-doc back-stack push. Skip if a stack walk
@@ -490,36 +466,17 @@ struct ContentView: View {
         }
     }
 
-    /// HStack + toolbar + every notification / lifecycle handler. Split out
+    /// Split view + toolbar + every notification / lifecycle handler. Split out
     /// from `body` because the full modifier chain blew the SwiftUI
     /// type-checker's expression-complexity budget when theming modifiers
     /// were stacked on top.
     private var layoutBody: some View {
-        HStack(spacing: 0) {
-            if !sidebarCollapsed {
-                sidebar
-                    .frame(width: sidebarWidth)
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-
-                dragHandle
-            } else {
-                edgeGutter
-            }
-
-            markdownView
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if inspectorVisible {
-                Divider()
-                inspectorPanel
-                    .frame(width: inspectorWidth)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
-            }
-        }
-        .animation(.easeOut(duration: 0.22), value: inspectorVisible)
-        .animation(.easeOut(duration: 0.22), value: sidebarCollapsed)
-        .navigationTitle(selectedEntry?.filename ?? "mdv")
+        navigationLayout
+        .navigationTitle(selectedEntry?.filename ?? currentFolder?.lastPathComponent ?? "mdv")
         .toolbar { toolbarContent }
+        .onChange(of: sidebarCollapsed) { collapsed in
+            paneTracker.sidebarRightEdge = collapsed ? 0 : defaultSidebarWidth
+        }
         .modifier(NotificationHandlers(
             openFile: { performIfCommandWindow { openFileDialog() } },
             openFileInNewWindow: { performIfCommandWindow { openFileDialogInNewWindow() } },
@@ -569,6 +526,7 @@ struct ContentView: View {
                 placeholderIsCurrent = false
             }
             bookmarkNavInProgress = false
+            locationLoader.cancel()
             loadCurrentEntry()
             lastLoadedEntry = selectedEntry
         }
@@ -672,7 +630,7 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            paneTracker.sidebarRightEdge = sidebarCollapsed ? 0 : (sidebarWidth + 8) // include drag handle width
+            paneTracker.sidebarRightEdge = sidebarCollapsed ? 0 : defaultSidebarWidth
             paneTracker.install()
             if let url = initialURL {
                 loadFile(url)
@@ -687,18 +645,13 @@ struct ContentView: View {
                 persistScrollPosition(for: entry)
             }
             documentLoader.cancel()
-            directoryLoader.cancel()
+            locationLoader.cancel()
             documentSearch.cancel()
             globalSearchDebouncer.cancel()
             flashClearDebouncer.cancel()
             zoomHUDDismiss.cancel()
             fileWatcher.cancel()
             paneTracker.uninstall()
-        }
-        .onChange(of: sidebarWidth) { newValue in
-            if !sidebarCollapsed {
-                paneTracker.sidebarRightEdge = newValue + 8
-            }
         }
     }
 
@@ -711,49 +664,82 @@ struct ContentView: View {
         action()
     }
 
-    /// Pushes the current theme into the host NSWindow. We let SwiftUI's
-    /// `.toolbarBackground(...)` paint the unified title-bar/toolbar strip,
-    /// and use the AppKit window only for things SwiftUI can't reach:
-    ///
-    /// - solid `backgroundColor` so empty regions / window edges show theme
-    ///   instead of the desktop bleeding through
-    /// - `appearance` so the traffic-light buttons and any remaining
-    ///   system-tinted chrome flip with the theme's light/dark preference
-    private func applyThemeToWindow(_ window: NSWindow) {
-        let theme = appearance.current
-        let bg = NSColor(theme.background)
+    /// Let the system own the sidebar, inspector, and unified toolbar materials.
+    /// The user's background color belongs to the document reading surface.
+    private func applyAppearanceToWindow(_ window: NSWindow) {
+        window.appearance = NSAppearance(named: appearance.current.isDark ? .darkAqua : .aqua)
+    }
 
-        window.styleMask.insert(.fullSizeContentView)
-        window.titlebarAppearsTransparent = true
-        window.isOpaque = true
-        window.backgroundColor = bg
-        window.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+    private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { sidebarCollapsed ? .detailOnly : .all },
+            set: { sidebarCollapsed = $0 == .detailOnly }
+        )
+    }
 
-        // SwiftUI's `.toolbarBackground(.hidden, for: .windowToolbar)`
-        // only hides the *material*; the underlying NSView for the title
-        // bar / toolbar strip is still opaque, paints itself with the
-        // system frame color, and covers everything we did above. Force
-        // its backing layer to the theme color so the strip actually
-        // matches the rest of the window.
-        //
-        // The titlebar container view holds the traffic-light area AND
-        // the toolbar items, so coloring it once handles the whole
-        // unified strip. Walked from `closeButton.superview.superview`
-        // because Apple's view-hierarchy class names (`_NSTitlebarView`,
-        // `_NSTitlebarContainerView`) are private — the relative path is
-        // the stable handle.
-        if let titlebar = window.standardWindowButton(.closeButton)?.superview,
-           let container = titlebar.superview {
-            container.wantsLayer = true
-            container.layer?.backgroundColor = bg.cgColor
-            titlebar.wantsLayer = true
-            titlebar.layer?.backgroundColor = bg.cgColor
+    @ViewBuilder
+    private var navigationLayout: some View {
+        if #available(macOS 14.0, *) {
+            navigationSplitView
+                .inspector(isPresented: $inspectorVisible) {
+                    inspectorPanel
+                        .inspectorColumnWidth(min: 180, ideal: inspectorWidth, max: 400)
+                }
+        } else {
+            navigationSplitView
+        }
+    }
+
+    private var navigationSplitView: some View {
+        NavigationSplitView(columnVisibility: sidebarVisibility) {
+            sidebar
+                .navigationSplitViewColumnWidth(
+                    min: minSidebarWidth, ideal: defaultSidebarWidth, max: maxSidebarWidth
+                )
+        } detail: {
+            if #available(macOS 14.0, *) {
+                markdownView
+            } else {
+                // Keep macOS 13 support, before SwiftUI introduced inspectors.
+                HSplitView {
+                    markdownView
+                    if inspectorVisible {
+                        inspectorPanel
+                            .frame(minWidth: 180, idealWidth: inspectorWidth, maxWidth: 400)
+                    }
+                }
+            }
         }
     }
 
     // MARK: - Sidebar
 
     private var sidebar: some View {
+        VSplitView {
+            FolderBrowserView(
+                root: currentFolder,
+                selectedFile: selectedEntry.map { URL(fileURLWithPath: $0.path) },
+                open: loadFile,
+                chooseFolder: openFileDialog
+            )
+            .frame(minHeight: 140, idealHeight: 300, maxHeight: .infinity)
+
+            historyPane
+                .frame(minHeight: 140, idealHeight: 260, maxHeight: .infinity)
+        }
+        .background {
+            GeometryReader { geometry in
+                Color.clear
+                    .onAppear { paneTracker.sidebarRightEdge = geometry.size.width }
+                    .onChange(of: geometry.size.width) { width in
+                        paneTracker.sidebarRightEdge = width
+                    }
+            }
+        }
+        .tint(appearance.current.accent)
+    }
+
+    private var historyPane: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 Text("History")
@@ -801,9 +787,6 @@ struct ContentView: View {
                 historyList
             }
         }
-        .background(appearance.current.secondaryBackground)
-        .environment(\.colorScheme, appearance.current.isDark ? .dark : .light)
-        .tint(appearance.current.accent)
     }
 
     private func closeSidebarSearch() {
@@ -827,6 +810,11 @@ struct ContentView: View {
                         .tint(.red)
                     }
                     .contextMenu {
+                        Button {
+                            copyFilePath(entry.path)
+                        } label: {
+                            Label("Copy File Path", systemImage: "doc.on.doc")
+                        }
                         Button("Reveal in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
                         }
@@ -1086,17 +1074,16 @@ struct ContentView: View {
         HStack(spacing: 8) {
             Image(systemName: "doc.text")
                 .font(.system(size: 13))
-                .foregroundStyle(appearance.current.secondaryText)
+                .foregroundStyle(.secondary)
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 1) {
                 Text(entry.filename)
                     .font(.system(size: 13))
-                    .foregroundStyle(appearance.current.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(prettyPath(entry.path))
+                Text(prettyDirectoryPath(entry.path))
                     .font(.system(size: 11))
-                    .foregroundStyle(appearance.current.secondaryText)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.head)
             }
@@ -1126,9 +1113,26 @@ struct ContentView: View {
         }
     }
 
+    private func copyFilePath(_ path: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+    }
+
     private func prettyPath(_ path: String) -> String {
+        abbreviatingHomeDirectory(in: path)
+    }
+
+    private func prettyDirectoryPath(_ path: String) -> String {
+        let directory = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        return abbreviatingHomeDirectory(in: directory)
+    }
+
+    private func abbreviatingHomeDirectory(in path: String) -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        if path.hasPrefix(home) {
+        if path == home {
+            return "~"
+        }
+        if path.hasPrefix(home + "/") {
             return "~" + path.dropFirst(home.count)
         }
         return path
@@ -1142,7 +1146,7 @@ struct ContentView: View {
             Button(action: openFileDialog) {
                 Image(systemName: "plus")
             }
-            .help("Open file (⌘O)")
+            .help("Open file or folder (⌘O)")
         }
         ToolbarItem(placement: .primaryAction) { editButton }
         ToolbarItem(placement: .primaryAction) {
@@ -1242,109 +1246,14 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Drag Handle
-
-    private var dragHandle: some View {
-        ZStack {
-            Color.clear
-                .frame(width: 8)
-                .contentShape(Rectangle())
-            Rectangle()
-                .fill(dragHandleHovered ? appearance.current.accent.opacity(0.5) : appearance.current.divider)
-                .frame(width: dragHandleHovered ? 2 : 1)
-                .animation(.easeInOut(duration: 0.15), value: dragHandleHovered)
-
-            // Hover-revealed collapse affordance: a small chevron-left button
-            // that fades in only while the mouse is over the divider area.
-            // The Button consumes its own click before the surrounding
-            // DragGesture sees it, so drag-to-resize and click-to-collapse
-            // coexist on the same 8pt strip without a mode toggle.
-            collapseChevron(direction: .left, visible: dragHandleHovered) {
-                toggleSidebar()
-            }
-        }
-        .onHover { inside in
-            dragHandleHovered = inside
-            if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-        }
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    let start = sidebarDragStartWidth ?? sidebarWidth
-                    if sidebarDragStartWidth == nil { sidebarDragStartWidth = start }
-                    let newWidth = start + value.translation.width
-                    sidebarWidth = min(max(newWidth, minSidebarWidth), maxSidebarWidth)
-                }
-                .onEnded { _ in sidebarDragStartWidth = nil }
-        )
-    }
-
-    /// Thin (6pt) hot zone painted on the left edge while the sidebar is
-    /// collapsed. The chevron-right expand button stays visible at all
-    /// times — when the sidebar is hidden there's no other cue that it
-    /// can be brought back, so discoverability beats minimalism here.
-    /// The 1pt accent-tinted stripe still only appears on hover so the
-    /// edge isn't always wearing a visible rule.
-    private var edgeGutter: some View {
-        ZStack {
-            Color.clear
-                .frame(width: 6)
-                .contentShape(Rectangle())
-            Rectangle()
-                .fill(edgeGutterHovered ? appearance.current.accent.opacity(0.5) : Color.clear)
-                .frame(width: edgeGutterHovered ? 2 : 1)
-                .animation(.easeInOut(duration: 0.15), value: edgeGutterHovered)
-
-            collapseChevron(direction: .right, visible: true) {
-                toggleSidebar()
-            }
-        }
-        .onHover { inside in
-            edgeGutterHovered = inside
-        }
-    }
-
-    /// Shared chevron button used by both the expanded-state drag handle
-    /// (chevron points left → collapse) and the collapsed-state edge
-    /// gutter (chevron points right → expand). Fades in/out on hover via
-    /// `.opacity` so the surrounding strip doesn't reflow when the mouse
-    /// arrives or leaves. Sized small (16×22) and placed in the top
-    /// quarter of the strip — high enough to feel like an affordance, not
-    /// a button bar.
-    private enum ChevronDirection { case left, right }
-
-    private func collapseChevron(direction: ChevronDirection, visible: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: direction == .left ? "chevron.left" : "chevron.right")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(appearance.current.text.opacity(0.55))
-                .frame(width: 16, height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(appearance.current.background.opacity(0.85))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .stroke(appearance.current.divider, lineWidth: 0.5)
-                        )
-                )
-        }
-        .buttonStyle(.plain)
-        .opacity(visible ? 1 : 0)
-        .animation(.easeOut(duration: 0.18), value: visible)
-        .help(direction == .left ? "Hide Sidebar (⌃⌘S)" : "Show Sidebar (⌃⌘S)")
-        // Anchor near the top of the strip so the button is in a
-        // glanceable, predictable spot — not floating in dead center.
-        .frame(maxHeight: .infinity, alignment: .top)
-        .padding(.top, 14)
-        .allowsHitTesting(visible)
-    }
-
     private func toggleSidebar() {
         sidebarCollapsed.toggle()
         // Pane tracker classifies clicks by x-coord against the right edge
-        // of the sidebar (drag handle included). Collapsed → 0 means every
+        // of the sidebar. Collapsed → 0 means every
         // click routes to the viewer pane, so ⌘F lands in the in-doc find.
-        paneTracker.sidebarRightEdge = sidebarCollapsed ? 0 : (sidebarWidth + 8)
+        // The sidebar's geometry reader replaces the default width with the
+        // native split view's actual width as soon as it is laid out.
+        paneTracker.sidebarRightEdge = sidebarCollapsed ? 0 : defaultSidebarWidth
     }
 
     // MARK: - Markdown View
@@ -1565,8 +1474,6 @@ struct ContentView: View {
                 }
             }
         }
-        .background(appearance.current.secondaryBackground)
-        .environment(\.colorScheme, appearance.current.isDark ? .dark : .light)
         .tint(appearance.current.accent)
     }
 
@@ -2442,6 +2349,11 @@ struct ContentView: View {
                 Text("No file open")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.secondary)
+                if currentFolder != nil {
+                    Text("Choose a document in the folder tree")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                }
                 HStack(spacing: 6) {
                     Text("Drag and drop, or press")
                         .font(.system(size: 12))
@@ -2451,7 +2363,7 @@ struct ContentView: View {
                 }
             }
             Button(action: openFileDialog) {
-                Text("Open File…")
+                Text("Open File or Folder…")
                     .frame(minWidth: 100)
             }
             .controlSize(.large)
@@ -2486,8 +2398,9 @@ struct ContentView: View {
                                      .init(filenameExtension: "markdown")!,
                                      .plainText]
         panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.message = "Choose a Markdown file"
+        panel.canChooseDirectories = true
+        panel.directoryURL = currentFolder
+        panel.message = "Choose a Markdown file or folder"
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         loadFile(url)
@@ -2499,8 +2412,9 @@ struct ContentView: View {
                                      .init(filenameExtension: "markdown")!,
                                      .plainText]
         panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.message = "Choose a Markdown file"
+        panel.canChooseDirectories = true
+        panel.directoryURL = currentFolder
+        panel.message = "Choose a Markdown file or folder"
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         spawnNewWindow(with: url)
@@ -2524,38 +2438,28 @@ struct ContentView: View {
     }
 
     private func loadFile(_ url: URL) {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return }
-        if isDir.boolValue {
-            loadDirectory(url)
-            return
-        }
-        directoryLoader.cancel()
-        guard FileManager.default.isReadableFile(atPath: url.path) else { return }
-        let entry = history.add(path: url.path)
-        selectedEntry = entry
-    }
-
-    /// When opened with a directory: pick README.md (case-insensitive) — or
-    /// the alphabetically-first markdown file if there is no README — as the
-    /// document to render, and seed history with the rest of the directory's
-    /// markdown files so the sidebar surfaces them as siblings.
-    private func loadDirectory(_ url: URL) {
-        directoryLoader.scan(url: url) { mdFiles in
-            guard !mdFiles.isEmpty else { return }
-            let primary = mdFiles.first {
-                $0.deletingPathExtension().lastPathComponent.caseInsensitiveCompare("README") == .orderedSame
-            } ?? mdFiles[0]
-            let displayOrder = [primary.path] + mdFiles
-                .filter { $0 != primary }
-                .map(\.path)
-            if let entry = history.addBatch(
-                pathsInDisplayOrder: displayOrder,
-                primaryPath: primary.path
-            ) {
-                selectedEntry = entry
+        locationLoader.open(url: url) { location, isDirectory in
+            if isDirectory {
+                loadDirectory(location)
+            } else {
+                selectedEntry = history.add(path: location.path)
             }
         }
+    }
+
+    private func loadDirectory(_ url: URL) {
+        currentFolder = url
+        sidebarCollapsed = false
+        selectedEntry = nil
+        documentLoader.cancel()
+        fileWatcher.cancel()
+        pendingFragment = nil
+        pendingPostLoadAnchor = nil
+        pendingAnchorBlock = nil
+        pendingScrollRestore = false
+        currentBookmarkID = nil
+        placeholderIsCurrent = false
+        closeFind()
     }
 
     // MARK: - Bookmarks
@@ -2745,6 +2649,7 @@ struct ContentView: View {
             fileWatcher.cancel()
             return
         }
+        currentFolder = URL(fileURLWithPath: entry.path).deletingLastPathComponent().standardizedFileURL
         // Mark the upcoming `rawMarkdown` change as a fresh load so the
         // rawMarkdown onChange handler will restore the saved scroll
         // anchor for this file (if any). FileWatcher takes a different
@@ -2800,8 +2705,6 @@ struct ContentView: View {
         provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, _ in
             guard let data = item as? Data,
                   let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-            let ext = url.pathExtension.lowercased()
-            guard ["md", "markdown", "txt", "mdown", "mkd"].contains(ext) else { return }
             DispatchQueue.main.async {
                 loadFile(url)
             }
