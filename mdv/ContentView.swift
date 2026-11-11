@@ -810,11 +810,7 @@ struct ContentView: View {
                         .tint(.red)
                     }
                     .contextMenu {
-                        Button {
-                            copyFilePath(entry.path)
-                        } label: {
-                            Label("Copy File Path", systemImage: "doc.on.doc")
-                        }
+                        CopyPathMenuItems(url: URL(fileURLWithPath: entry.path), relativeTo: currentFolder)
                         Button("Reveal in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
                         }
@@ -906,6 +902,7 @@ struct ContentView: View {
                             hitRow(hit)
                                 .contextMenu {
                                     Button("Open") { openHit(hit) }
+                                    CopyPathMenuItems(url: URL(fileURLWithPath: hit.path), relativeTo: currentFolder)
                                     Button("Reveal in Finder") {
                                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: hit.path)])
                                     }
@@ -1111,11 +1108,6 @@ struct ContentView: View {
         if wasSelected {
             selectedEntry = history.entries.first
         }
-    }
-
-    private func copyFilePath(_ path: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(path, forType: .string)
     }
 
     private func prettyPath(_ path: String) -> String {
@@ -2649,7 +2641,12 @@ struct ContentView: View {
             fileWatcher.cancel()
             return
         }
-        currentFolder = URL(fileURLWithPath: entry.path).deletingLastPathComponent().standardizedFileURL
+        let fileURL = URL(fileURLWithPath: entry.path).standardizedFileURL
+        // Preserve the browsing root (and expanded folders) for files anywhere
+        // within its tree. Opening an unrelated file establishes a new root.
+        if currentFolder.map({ fileURL.pathComponents.starts(with: $0.standardizedFileURL.pathComponents) }) != true {
+            currentFolder = fileURL.deletingLastPathComponent()
+        }
         // Mark the upcoming `rawMarkdown` change as a fresh load so the
         // rawMarkdown onChange handler will restore the saved scroll
         // anchor for this file (if any). FileWatcher takes a different

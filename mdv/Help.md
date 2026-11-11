@@ -6,8 +6,9 @@ A "totally solved problem in computer science" rendered into a window. Here is w
 
 - **⌘O** opens a file or folder. **⌘⇧O** opens one in a new window.
 - Drop a `.md` (or `.markdown`, or `.mdown`) onto the icon — works.
-- Open or drop a *directory* to browse it in the upper sidebar without opening a document. Expand folders and select a Markdown or text file to read it. Opening a file shows its parent folder in the tree.
+- Open or drop a *directory* to browse it in the upper sidebar without opening a document. Expand folders and select a Markdown or text file to read it. Selecting a file within this folder keeps the tree rooted here, including files in subfolders. Opening a file outside the tree shows its parent folder instead.
 - The lower sidebar holds your history, separated from the folder tree by a draggable divider. Browsing a folder does not add its files to history.
+- Double-click a subfolder to make it the current folder. Use its disclosure arrow to expand it without changing the current folder.
 - Run `mdv FILE` from the terminal once you have installed the CLI. Hit **mdv → Install Command Line Tool…** to drop the symlink into `/usr/local/bin`. Yes, it asks for your password. No, it is not phoning home.
 
 ## Moving around

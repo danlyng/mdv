@@ -85,7 +85,7 @@ struct FolderBrowserView: View {
 
             if let root {
                 List(selection: selection) {
-                    FolderContentsView(directory: root, revision: revision, open: open)
+                    FolderContentsView(root: root, directory: root, revision: revision, open: open)
                 }
                 .id(root)
                 .listStyle(.sidebar)
@@ -110,6 +110,7 @@ struct FolderBrowserView: View {
 }
 
 private struct FolderContentsView: View {
+    let root: URL
     let directory: URL
     let revision: Int
     let open: (URL) -> Void
@@ -128,7 +129,7 @@ private struct FolderContentsView: View {
             } else {
                 ForEach(items) { item in
                     if item.isDirectory {
-                        FolderBranchView(item: item, revision: revision, open: open)
+                        FolderBranchView(root: root, item: item, revision: revision, open: open)
                     } else {
                         Label(item.name, systemImage: "doc.text")
                             .lineLimit(1)
@@ -136,6 +137,7 @@ private struct FolderContentsView: View {
                             .tag(item.url)
                             .help(item.url.path)
                             .contextMenu {
+                                CopyPathMenuItems(url: item.url, relativeTo: root)
                                 Button("Reveal in Finder") {
                                     NSWorkspace.shared.activateFileViewerSelecting([item.url])
                                 }
@@ -168,6 +170,7 @@ private struct FolderContentsView: View {
 }
 
 private struct FolderBranchView: View {
+    let root: URL
     let item: FolderItem
     let revision: Int
     let open: (URL) -> Void
@@ -178,15 +181,19 @@ private struct FolderBranchView: View {
             if expanded {
                 // Type erasure terminates the recursive view type. State and
                 // directory work live only as long as this branch is expanded.
-                AnyView(FolderContentsView(directory: item.url, revision: revision, open: open))
+                AnyView(FolderContentsView(root: root, directory: item.url, revision: revision, open: open))
             }
         } label: {
             Label(item.name, systemImage: "folder")
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { open(item.url) }
                 .help(item.url.path)
                 .contextMenu {
                     Button("Open Folder") { open(item.url) }
+                    CopyPathMenuItems(url: item.url, relativeTo: root)
                     Button("Reveal in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([item.url])
                     }
