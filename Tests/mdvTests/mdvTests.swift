@@ -37,3 +37,30 @@ struct MathTests {
         }
     }
 }
+
+struct YAMLFrontMatterTests {
+    @Test func extractsMultilineHeaderAndBody() {
+        let raw = "---\ntitle: Example\ntags:\n  - one\n\n# YAML comment\n---\n# Heading\nBody"
+        let header = YAMLFrontMatter.extract(from: raw)
+        #expect(header?.yaml == "title: Example\ntags:\n  - one\n\n# YAML comment")
+        #expect(header?.remainder == "# Heading\nBody")
+        #expect(header?.source == "---\ntitle: Example\ntags:\n  - one\n\n# YAML comment\n---")
+    }
+
+    @Test func handlesCRLFAndEndMarker() {
+        let header = YAMLFrontMatter.extract(from: "---\r\ntitle: Example\r\n...\r\nText")
+        #expect(header?.yaml == "title: Example\r")
+        #expect(header?.remainder == "Text")
+    }
+
+    @Test(arguments: ["---\ntitle: unclosed", "Text\n---\ntitle: example\n---", " ---\na: b\n---"])
+    func leavesOtherMarkdownAlone(source: String) {
+        #expect(YAMLFrontMatter.extract(from: source) == nil)
+    }
+
+    @Test func protectsEmbeddedFences() {
+        let header = YAMLFrontMatter.extract(from: "---\nvalue: |\n  ~~~\n---")!
+        #expect(header.markdownCodeBlock.hasPrefix("~~~~yaml\n"))
+        #expect(header.markdownCodeBlock.hasSuffix("\n~~~~"))
+    }
+}

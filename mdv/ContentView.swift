@@ -2008,7 +2008,7 @@ struct ContentView: View {
     /// block-level tint for find feedback.
     @ViewBuilder
     private func blockView(block: ParsedBlock, idx: Int) -> some View {
-        if !block.hasMath && shouldInlineHighlight(block: block.raw, idx: idx) {
+        if !block.isFrontMatter && !block.hasMath && shouldInlineHighlight(block: block.raw, idx: idx) {
             // Find-highlight path: render straight punctuation. Smartening
             // here would shift character offsets and misalign the yellow
             // highlight ranges (which were computed against rawMarkdown).
@@ -2723,12 +2723,14 @@ fileprivate struct ParsedBlock {
     let raw: String
     let plainContent: MarkdownContent
     let hasMath: Bool
+    let isFrontMatter: Bool
     let smartContent: MarkdownContent?
 
-    init(raw: String) {
+    init(raw: String, frontMatter: YAMLFrontMatter? = nil) {
         self.raw = raw
-        let prepared = MathMarkdown.replacingMath(in: raw)
-        self.hasMath = prepared != raw
+        self.isFrontMatter = frontMatter != nil
+        let prepared = frontMatter?.markdownCodeBlock ?? MathMarkdown.replacingMath(in: raw)
+        self.hasMath = frontMatter == nil && prepared != raw
         self.plainContent = MarkdownContent(prepared)
         let smartened = smartenMarkdown(prepared)
         self.smartContent = smartened == prepared ? nil : MarkdownContent(smartened)
@@ -2770,12 +2772,15 @@ fileprivate struct ParsedDocument: Equatable {
     }
 
     init(raw: String) {
-        let blocks = Self.parseBlocks(raw)
-        let tocHeadings = Self.parseTOC(blocks: blocks)
+        let frontMatter = YAMLFrontMatter.extract(from: raw)
+        let blocks = frontMatter.map { [$0.source] + Self.parseBlocks($0.remainder) } ?? Self.parseBlocks(raw)
+        let tocHeadings = Self.parseTOC(blocks: blocks, hasFrontMatter: frontMatter != nil)
         self.init(
             raw: raw,
             blocks: blocks,
-            renderBlocks: blocks.map(ParsedBlock.init),
+            renderBlocks: blocks.enumerated().map { index, block in
+                ParsedBlock(raw: block, frontMatter: index == 0 ? frontMatter : nil)
+            },
             tocHeadings: tocHeadings,
             headingBlockIndices: Set(tocHeadings.map(\.blockIndex))
         )
@@ -2845,9 +2850,10 @@ fileprivate struct ParsedDocument: Equatable {
         return result
     }
 
-    private static func parseTOC(blocks: [String]) -> [ContentView.TOCHeading] {
+    private static func parseTOC(blocks: [String], hasFrontMatter: Bool) -> [ContentView.TOCHeading] {
         var result: [ContentView.TOCHeading] = []
         for (idx, block) in blocks.enumerated() {
+            if hasFrontMatter && idx == 0 { continue }
             let trimmed = block.trimmingCharacters(in: .whitespacesAndNewlines)
             // Skip fenced code blocks even if they start with #
             if trimmed.hasPrefix("```") { continue }
