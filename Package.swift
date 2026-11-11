@@ -8,6 +8,7 @@ let package = Package(
         .package(url: "https://github.com/gonzalezreal/swift-markdown-ui", from: "2.0.2"),
         .package(url: "https://github.com/ChimeHQ/SwiftTreeSitter", from: "0.8.0"),
         .package(url: "https://github.com/lukilabs/beautiful-mermaid-swift", from: "1.0.4"),
+        .package(url: "https://github.com/mgriebling/SwiftMath.git", from: "1.7.0"),
     ],
     targets: [
         .executableTarget(
@@ -17,6 +18,7 @@ let package = Package(
                 .product(name: "MarkdownUI", package: "swift-markdown-ui"),
                 .product(name: "SwiftTreeSitter", package: "SwiftTreeSitter"),
                 .product(name: "BeautifulMermaid", package: "beautiful-mermaid-swift"),
+                .product(name: "SwiftMath", package: "SwiftMath"),
             ],
             path: "mdv",
             exclude: [
@@ -60,6 +62,8 @@ let package = Package(
             ],
             publicHeadersPath: "include"
         ),
+        .testTarget(name: "mdvTests",dependencies: [
+    .target(name: "mdv"),]),
     ],
     cxxLanguageStandard: .cxx17
 )

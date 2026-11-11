@@ -66,3 +66,10 @@ Markdown viewer. But those prompts alone did get us to a Markdown viewer that wa
 ![Mdv Screenshot](MDV-SCREEN.png)
 
 I make it look real nice like.
+
+### Math
+
+Use `$E = mc^2$` for inline LaTeX and `$$\frac{a}{b}$$` for display math.
+Display expressions can span multiple lines. Rendering is native and works offline.
+Code spans and fenced code blocks stay literal; use `\$` for a literal dollar sign.
+Unsupported LaTeX commands fall back to their source text. See [math examples](test-docs/math.md).

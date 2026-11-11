@@ -1277,7 +1277,8 @@ struct ContentView: View {
                         .markdownCodeSyntaxHighlighter(.mdv(theme: appearance.current))
                         .markdownImageProvider(LocalImageProvider(
                             baseURL: currentDocumentDirectory,
-                            loadRemoteImages: loadRemoteImages
+                            loadRemoteImages: loadRemoteImages,
+                            mathFontSize: appearance.current.baseFontSize * appearance.fontScale
                         ))
                         .padding(.horizontal, appearance.current.articleHorizontalPadding)
                         .padding(.vertical, 28)
@@ -2007,7 +2008,7 @@ struct ContentView: View {
     /// block-level tint for find feedback.
     @ViewBuilder
     private func blockView(block: ParsedBlock, idx: Int) -> some View {
-        if shouldInlineHighlight(block: block.raw, idx: idx) {
+        if !block.hasMath && shouldInlineHighlight(block: block.raw, idx: idx) {
             // Find-highlight path: render straight punctuation. Smartening
             // here would shift character offsets and misalign the yellow
             // highlight ranges (which were computed against rawMarkdown).
@@ -2017,6 +2018,8 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             Markdown(block.content(useSmartTypography: smartTypographyEnabled))
+                .markdownInlineImageProvider(MathInlineImageProvider(fontSize: appearance.current.baseFontSize * appearance.fontScale))
+                .id("math-render-\(idx)-\(block.hasMath ? appearance.current.baseFontSize * appearance.fontScale : 0)")
         }
     }
 
@@ -2719,13 +2722,16 @@ struct ContentView: View {
 fileprivate struct ParsedBlock {
     let raw: String
     let plainContent: MarkdownContent
+    let hasMath: Bool
     let smartContent: MarkdownContent?
 
     init(raw: String) {
         self.raw = raw
-        self.plainContent = MarkdownContent(raw)
-        let smartened = smartenMarkdown(raw)
-        self.smartContent = smartened == raw ? nil : MarkdownContent(smartened)
+        let prepared = MathMarkdown.replacingMath(in: raw)
+        self.hasMath = prepared != raw
+        self.plainContent = MarkdownContent(prepared)
+        let smartened = smartenMarkdown(prepared)
+        self.smartContent = smartened == prepared ? nil : MarkdownContent(smartened)
     }
 
     func content(useSmartTypography: Bool) -> MarkdownContent {
@@ -2791,6 +2797,9 @@ fileprivate struct ParsedDocument: Equatable {
         var current: [String] = []
         var fenceMarker: String? = nil  // nil → outside, "```" or "~~~" → inside
         let lines = raw.components(separatedBy: "\n")
+        let mathRanges = MathMarkdown.expressions(in: raw).filter(\.display).map(\.range)
+        var lineOffset = 0
+        var mathIndex = 0
 
         func flush() {
             let joined = current.joined(separator: "\n")
@@ -2800,6 +2809,12 @@ fileprivate struct ParsedDocument: Equatable {
         }
 
         for line in lines {
+            defer { lineOffset += (line as NSString).length + 1 }
+            while mathIndex < mathRanges.count && NSMaxRange(mathRanges[mathIndex]) <= lineOffset { mathIndex += 1 }
+            if mathIndex < mathRanges.count && NSLocationInRange(lineOffset, mathRanges[mathIndex]) {
+                current.append(line)
+                continue
+            }
             let trimmedStart = line.drop(while: { $0 == " " })
             if let marker = fenceMarker {
                 current.append(line)
@@ -3286,6 +3301,7 @@ struct LocalImageProvider: ImageProvider {
     /// without the user opting in (privacy + tracking-pixel hygiene, mirrors
     /// Apple Mail's default behavior).
     let loadRemoteImages: Bool
+    var mathFontSize: CGFloat = 17
 
     func makeImage(url: URL?) -> some View {
         Group {
@@ -3300,7 +3316,9 @@ struct LocalImageProvider: ImageProvider {
     @ViewBuilder
     private func content(for url: URL) -> some View {
         let resolved = resolve(url)
-        if resolved.scheme == "data" {
+        if resolved.scheme == "mdv-math" {
+            MathImageView(url: resolved, fontSize: mathFontSize)
+        } else if resolved.scheme == "data" {
             dataURIImage(resolved)
         } else if resolved.isFileURL {
             localFileImage(resolved)

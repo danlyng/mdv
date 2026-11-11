@@ -20,6 +20,13 @@ build config="release":
     swift build -c "$CONFIG"
 
     BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
+    # SwiftPM's executable accessor uses the bundle root. Signed macOS apps
+    # keep resources under Contents/Resources; adjust generated code, then rebuild.
+    ACCESSOR="$BIN_DIR/SwiftMath.build/DerivedSources/resource_bundle_accessor.swift"
+    if [ -f "$ACCESSOR" ] && grep -q 'Bundle.main.bundleURL' "$ACCESSOR"; then
+        perl -pi -e 's/Bundle\.main\.bundleURL/Bundle.main.resourceURL!/g' "$ACCESSOR"
+        swift build -c "$CONFIG"
+    fi
     BIN="$BIN_DIR/mdv"
     [ -x "$BIN" ] || { echo "✗ binary missing at $BIN"; exit 1; }
 
@@ -35,6 +42,11 @@ build config="release":
     cp mdv/Fonts/*.ttf              "$APP/Contents/Resources/"
     cp mdv/Fonts/*.txt              "$APP/Contents/Resources/"
     cp mdv/Grammars/*-highlights.scm "$APP/Contents/Resources/"
+
+    # SwiftPM resource bundles include the math fonts and their licenses.
+    for bundle in "$BIN_DIR"/*.bundle; do
+        [ ! -d "$bundle" ] || cp -R "$bundle" "$APP/Contents/Resources/"
+    done
 
     # Bundle the CLI helper so the app can install /usr/local/bin/mdv pointing
     # at this script — the in-app "Install Command Line Tool…" menu symlinks
