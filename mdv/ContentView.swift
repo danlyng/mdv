@@ -2008,7 +2008,9 @@ struct ContentView: View {
     /// block-level tint for find feedback.
     @ViewBuilder
     private func blockView(block: ParsedBlock, idx: Int) -> some View {
-        if !block.isFrontMatter && !block.hasMath && shouldInlineHighlight(block: block.raw, idx: idx) {
+        if !block.isFrontMatter && !block.hasMath,
+           (!appearance.current.justifyParagraphs || isHeadingBlock(idx)),
+           shouldInlineHighlight(block: block.raw, idx: idx) {
             // Find-highlight path: render straight punctuation. Smartening
             // here would shift character offsets and misalign the yellow
             // highlight ranges (which were computed against rawMarkdown).
@@ -2017,10 +2019,23 @@ struct ContentView: View {
             Text(highlightedAttributedString(for: block.raw, idx: idx))
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            Markdown(block.content(useSmartTypography: smartTypographyEnabled))
+            let markdown = block.markdown(useSmartTypography: smartTypographyEnabled)
+            Markdown(markdown.content)
                 .markdownInlineImageProvider(MathInlineImageProvider(fontSize: appearance.current.baseFontSize * appearance.fontScale))
+                .modifier(JustifiedParagraphs(source: appearance.current.justifyParagraphs && !block.isFrontMatter
+                    ? markdown.source : nil))
+                .environment(\.readerParagraphFind, justifiedFindHighlight(for: block, at: idx))
                 .id("math-render-\(idx)-\(block.hasMath ? appearance.current.baseFontSize * appearance.fontScale : 0)")
         }
+    }
+
+    private func justifiedFindHighlight(for block: ParsedBlock, at idx: Int) -> ParagraphFindHighlight? {
+        guard appearance.current.justifyParagraphs, isSearching, !query.isEmpty,
+              !block.hasMath, matchedBlockIndices.contains(idx) else { return nil }
+        return ParagraphFindHighlight(
+            query: query,
+            isCurrent: matches.indices.contains(currentMatchIndex) && matches[currentMatchIndex].blockIndex == idx
+        )
     }
 
     /// Whether to apply SmartyPants-style typography on the next render.
@@ -2720,25 +2735,26 @@ struct ContentView: View {
 /// scroll tick reads `blocks`/`tocHeadings` in O(1) instead of re-splitting
 /// the whole raw string per visible row.
 fileprivate struct ParsedBlock {
+    typealias MarkdownVariant = (source: String, content: MarkdownContent)
+
     let raw: String
-    let plainContent: MarkdownContent
+    let plainMarkdown: MarkdownVariant
     let hasMath: Bool
     let isFrontMatter: Bool
-    let smartContent: MarkdownContent?
+    let smartMarkdown: MarkdownVariant?
 
     init(raw: String, frontMatter: YAMLFrontMatter? = nil) {
         self.raw = raw
         self.isFrontMatter = frontMatter != nil
         let prepared = frontMatter?.markdownCodeBlock ?? MathMarkdown.replacingMath(in: raw)
         self.hasMath = frontMatter == nil && prepared != raw
-        self.plainContent = MarkdownContent(prepared)
+        self.plainMarkdown = (prepared, MarkdownContent(prepared))
         let smartened = smartenMarkdown(prepared)
-        self.smartContent = smartened == prepared ? nil : MarkdownContent(smartened)
+        self.smartMarkdown = smartened == prepared ? nil : (smartened, MarkdownContent(smartened))
     }
 
-    func content(useSmartTypography: Bool) -> MarkdownContent {
-        if useSmartTypography, let smartContent { return smartContent }
-        return plainContent
+    func markdown(useSmartTypography: Bool) -> MarkdownVariant {
+        useSmartTypography ? smartMarkdown ?? plainMarkdown : plainMarkdown
     }
 }
 

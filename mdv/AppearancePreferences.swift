@@ -27,6 +27,7 @@ struct ReaderStyle: Identifiable, Hashable {
     var codeFontName: String? = nil
     var baseFontSize: CGFloat = 16
     var paragraphLineSpacingEm: CGFloat = 0.30
+    var justifyParagraphs: Bool = false
     var articleHorizontalPadding: CGFloat = 40
     var articleMaxWidth: CGFloat? = 860
 
@@ -143,6 +144,7 @@ final class AppearancePreferences: ObservableObject {
     private static let fontKey = "mdv_reader_font"
     private static let fontSizeKey = "mdv_reader_font_size"
     private static let columnWidthKey = "mdv_reader_column_width"
+    private static let justifyParagraphsKey = "mdv_reader_justify_paragraphs"
     private static let backgroundKey = "mdv_reader_background"
     private static let fontScaleKey = "mdv_font_scale"
 
@@ -189,6 +191,14 @@ final class AppearancePreferences: ObservableObject {
         }
     }
 
+    @Published var justifyParagraphs: Bool {
+        didSet {
+            guard justifyParagraphs != oldValue else { return }
+            defaults.set(justifyParagraphs, forKey: Self.justifyParagraphsKey)
+            rebuildStyle()
+        }
+    }
+
     @Published var backgroundColor: Color {
         didSet {
             let hex = Self.hexString(for: backgroundColor)
@@ -211,6 +221,7 @@ final class AppearancePreferences: ObservableObject {
         let fontSize = min(max(savedSize ?? Self.defaultFontSize, 12), 28)
         let savedColumnWidth = defaults.object(forKey: Self.columnWidthKey) as? Double
         let columnWidth = min(max(savedColumnWidth ?? Self.defaultColumnWidth, 480), 1_400)
+        let justifyParagraphs = defaults.bool(forKey: Self.justifyParagraphsKey)
         let backgroundHex = defaults.string(forKey: Self.backgroundKey) ?? Self.defaultBackgroundHex
         let background = Self.color(from: backgroundHex) ?? Self.color(from: Self.defaultBackgroundHex)!
         let savedScale = defaults.object(forKey: Self.fontScaleKey) as? Double ?? 1.0
@@ -219,6 +230,7 @@ final class AppearancePreferences: ObservableObject {
         self.fontChoice = font
         self.baseFontSize = fontSize
         self.columnWidth = columnWidth
+        self.justifyParagraphs = justifyParagraphs
         self.backgroundColor = background
         self.storedBackgroundHex = Self.hexString(for: background)
         self.fontScale = scale
@@ -226,6 +238,7 @@ final class AppearancePreferences: ObservableObject {
             fontChoice: font,
             baseFontSize: fontSize,
             columnWidth: columnWidth,
+            justifyParagraphs: justifyParagraphs,
             backgroundColor: background,
             backgroundHex: Self.hexString(for: background)
         )
@@ -239,6 +252,7 @@ final class AppearancePreferences: ObservableObject {
         fontChoice = Self.defaultFont
         baseFontSize = Self.defaultFontSize
         columnWidth = Self.defaultColumnWidth
+        justifyParagraphs = false
         backgroundColor = Self.color(from: Self.defaultBackgroundHex)!
     }
 
@@ -255,6 +269,7 @@ final class AppearancePreferences: ObservableObject {
             fontChoice: fontChoice,
             baseFontSize: baseFontSize,
             columnWidth: columnWidth,
+            justifyParagraphs: justifyParagraphs,
             backgroundColor: backgroundColor,
             backgroundHex: storedBackgroundHex
         )
@@ -276,6 +291,7 @@ final class AppearancePreferences: ObservableObject {
         fontChoice: ReaderFontChoice,
         baseFontSize: Double,
         columnWidth: Double,
+        justifyParagraphs: Bool,
         backgroundColor: Color,
         backgroundHex: String
     ) -> ReaderStyle {
@@ -289,7 +305,7 @@ final class AppearancePreferences: ObservableObject {
         let border = background.mixed(with: foreground, amount: isDark ? 0.20 : 0.14)
 
         return ReaderStyle(
-            id: "\(fontChoice.rawValue)|\(Int((baseFontSize * 10).rounded()))|\(Int(columnWidth))|\(backgroundHex)",
+            id: "\(fontChoice.rawValue)|\(Int((baseFontSize * 10).rounded()))|\(Int(columnWidth))|\(justifyParagraphs)|\(backgroundHex)",
             isDark: isDark,
             background: Color(background),
             secondaryBackground: Color(secondarySurface),
@@ -305,6 +321,7 @@ final class AppearancePreferences: ObservableObject {
             bodyFontFamily: fontChoice.markdownFamily,
             codeFontName: fontChoice.codeFontName,
             baseFontSize: CGFloat(baseFontSize),
+            justifyParagraphs: justifyParagraphs,
             articleMaxWidth: CGFloat(columnWidth),
             headingFontWeight: fontChoice.headingWeight,
             strongFontWeight: fontChoice.strongWeight,
@@ -370,6 +387,8 @@ struct ReaderPreferencesView: View {
                         .monospacedDigit()
                         .frame(width: 58, alignment: .trailing)
                 }
+
+                Toggle("Justify paragraphs", isOn: $appearance.justifyParagraphs)
 
                 ColorPicker(
                     "Background",
@@ -533,6 +552,7 @@ extension ReaderStyle {
         let h3Bottom = self.h3BottomSpacing
         let headWeight = self.headingFontWeight
         let strongWeight = self.strongFontWeight
+        let justifiedStyle = justifyParagraphs ? JustifiedParagraphStyle(reader: self, size: bodySize) : nil
 
         return Theme()
             .text {
@@ -625,10 +645,16 @@ extension ReaderStyle {
                     }
             }
             .paragraph { configuration in
-                configuration.label
-                    .fixedSize(horizontal: false, vertical: true)
-                    .relativeLineSpacing(.em(lineEm))
-                    .markdownMargin(top: 0, bottom: pBottom)
+                Group {
+                    if let justifiedStyle {
+                        JustifiedParagraph(configuration: configuration, style: justifiedStyle)
+                    } else {
+                        configuration.label
+                            .fixedSize(horizontal: false, vertical: true)
+                            .relativeLineSpacing(.em(lineEm))
+                    }
+                }
+                .markdownMargin(top: 0, bottom: pBottom)
             }
             .blockquote { configuration in
                 HStack(spacing: 0) {
@@ -637,6 +663,7 @@ extension ReaderStyle {
                         .relativeFrame(width: .em(0.2))
                     configuration.label
                         .markdownTextStyle { ForegroundColor(stxt) }
+                        .environment(\.readerParagraphColor, stxt)
                         .relativePadding(.horizontal, length: .em(1))
                 }
                 .fixedSize(horizontal: false, vertical: true)
