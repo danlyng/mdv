@@ -36,6 +36,17 @@ struct MathTests {
             #expect(!image.representations.isEmpty)
         }
     }
+
+    @Test(arguments: [false, true])
+    func rasterCacheTracksMathFont(display: Bool) async {
+        let latex = #"\sum_{i=1}^{n}\frac{a_i}{\sqrt{1+x^2}}"#
+        let renderer = MathRenderer()
+        let latin = await renderer.image(latex: latex, display: display, fontSize: 18)
+        let fira = await renderer.image(latex: latex, display: display, fontSize: 18, font: .firaFont)
+        let cachedFira = await renderer.image(latex: latex, display: display, fontSize: 18, font: .firaFont)
+        #expect(latin.tiffRepresentation != fira.tiffRepresentation)
+        #expect(fira === cachedFira)
+    }
 }
 
 struct YAMLFrontMatterTests {

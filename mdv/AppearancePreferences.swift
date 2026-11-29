@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import MarkdownUI
+import SwiftMath
 
 /// Stable render inputs derived from the user's font and background choices.
 /// Foreground and surface colors are calculated for contrast rather than chosen
@@ -169,6 +170,7 @@ final class AppearancePreferences: ObservableObject {
     static let fontScaleMax = 2.50
 
     private static let fontKey = "mdv_reader_font"
+    private static let mathFontKey = "mdv_reader_math_font"
     private static let fontSizeKey = "mdv_reader_font_size"
     private static let columnWidthKey = "mdv_reader_column_width"
     private static let justifyParagraphsKey = "mdv_reader_justify_paragraphs"
@@ -176,6 +178,7 @@ final class AppearancePreferences: ObservableObject {
     private static let fontScaleKey = "mdv_font_scale"
 
     private static let defaultFont: ReaderFontChoice = .preset(.system)
+    private static let defaultMathFont: MathFont = .latinModernFont
     private static let defaultFontSize = 16.0
     private static let defaultColumnWidth = 860.0
     private static let defaultBackgroundHex = "#FFFFFF"
@@ -189,6 +192,13 @@ final class AppearancePreferences: ObservableObject {
             guard fontChoice != oldValue else { return }
             defaults.set(fontChoice.storedValue, forKey: Self.fontKey)
             rebuildStyle()
+        }
+    }
+
+    @Published var mathFont: MathFont {
+        didSet {
+            guard mathFont != oldValue else { return }
+            defaults.set(mathFont.rawValue, forKey: Self.mathFontKey)
         }
     }
 
@@ -244,6 +254,8 @@ final class AppearancePreferences: ObservableObject {
 
         let font = defaults.string(forKey: Self.fontKey)
             .flatMap(ReaderFontChoice.init(storedValue:)) ?? Self.defaultFont
+        let mathFont = defaults.string(forKey: Self.mathFontKey)
+            .flatMap(MathFont.init(rawValue:)) ?? Self.defaultMathFont
         let savedSize = defaults.object(forKey: Self.fontSizeKey) as? Double
         let fontSize = min(max(savedSize ?? Self.defaultFontSize, 12), 28)
         let savedColumnWidth = defaults.object(forKey: Self.columnWidthKey) as? Double
@@ -255,6 +267,7 @@ final class AppearancePreferences: ObservableObject {
         let scale = Self.clampScale(savedScale)
 
         self.fontChoice = font
+        self.mathFont = mathFont
         self.baseFontSize = fontSize
         self.columnWidth = columnWidth
         self.justifyParagraphs = justifyParagraphs
@@ -277,6 +290,7 @@ final class AppearancePreferences: ObservableObject {
 
     func restoreDefaults() {
         fontChoice = Self.defaultFont
+        mathFont = Self.defaultMathFont
         baseFontSize = Self.defaultFontSize
         columnWidth = Self.defaultColumnWidth
         justifyParagraphs = false
@@ -410,6 +424,12 @@ struct ReaderPreferencesView: View {
                     }
                     Button("Browse Fonts…") {
                         showingInstalledFonts = true
+                    }
+                }
+
+                Picker("Math font", selection: $appearance.mathFont) {
+                    ForEach(MathFont.allCases) { font in
+                        Text(font.displayName).tag(font)
                     }
                 }
 

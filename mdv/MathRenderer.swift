@@ -3,6 +3,26 @@ import MarkdownUI
 import SwiftMath
 import SwiftUI
 
+extension MathFont {
+    var displayName: String {
+        switch self {
+        case .latinModernFont: return "Latin Modern Math"
+        case .kpMathLightFont: return "KpMath Light"
+        case .kpMathSansFont: return "KpMath Sans"
+        case .xitsFont: return "XITS Math"
+        case .termesFont: return "TeX Gyre Termes Math"
+        case .asanaFont: return "Asana Math"
+        case .eulerFont: return "Euler Math"
+        case .firaFont: return "Fira Math"
+        case .notoSansFont: return "Noto Sans Math"
+        case .libertinusFont: return "Libertinus Math"
+        case .garamondFont: return "Garamond Math"
+        case .leteSansFont: return "Lete Sans Math"
+        @unknown default: return rawValue
+        }
+    }
+}
+
 /// Serializes font initialization and typesetting, with a bounded raster cache.
 actor MathRenderer {
     static let shared = MathRenderer()
@@ -13,11 +33,12 @@ actor MathRenderer {
         cache.totalCostLimit = 32 * 1024 * 1024
     }
 
-    func image(latex: String, display: Bool, fontSize: CGFloat) -> NSImage {
-        let key = "\(display):\(fontSize):\(latex)" as NSString
+    func image(latex: String, display: Bool, fontSize: CGFloat, font: MathFont = .latinModernFont) -> NSImage {
+        let key = "\(font.rawValue):\(display):\(fontSize):\(latex)" as NSString
         if let cached = cache.object(forKey: key) { return cached }
         var math = MathImage(latex: latex, fontSize: fontSize, textColor: .black,
                              labelMode: display ? .display : .text)
+        math.font = font
         let (_, rendered, _) = math.asImage()
         let fallback = latex as NSString
         let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular), .foregroundColor: NSColor.black]
@@ -50,12 +71,15 @@ actor MathRenderer {
 
 struct MathInlineImageProvider: InlineImageProvider {
     let fontSize: CGFloat
+    let font: MathFont
 
     func image(with url: URL, label: String) async throws -> Image {
         guard let math = MathMarkdown.decode(url) else {
             return try await DefaultInlineImageProvider.default.image(with: url, label: label)
         }
-        let image = await MathRenderer.shared.image(latex: math.latex, display: math.display, fontSize: fontSize)
+        let image = await MathRenderer.shared.image(
+            latex: math.latex, display: math.display, fontSize: fontSize, font: font
+        )
         return Image(nsImage: image).renderingMode(.template)
     }
 }
@@ -63,6 +87,7 @@ struct MathInlineImageProvider: InlineImageProvider {
 struct MathImageView: View {
     let url: URL
     let fontSize: CGFloat
+    let font: MathFont
     @State private var image: NSImage?
 
     var body: some View {
@@ -82,9 +107,11 @@ struct MathImageView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .task(id: "\(url):\(fontSize)") {
+        .task(id: "\(url):\(fontSize):\(font.rawValue)") {
             guard let math = MathMarkdown.decode(url) else { return }
-            let rendered = await MathRenderer.shared.image(latex: math.latex, display: math.display, fontSize: fontSize)
+            let rendered = await MathRenderer.shared.image(
+                latex: math.latex, display: math.display, fontSize: fontSize, font: font
+            )
             guard !Task.isCancelled else { return }
             image = rendered
         }

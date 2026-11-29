@@ -1,5 +1,6 @@
 import SwiftUI
 import MarkdownUI
+import SwiftMath
 import AppKit
 import CoreServices
 import ImageIO
@@ -1278,7 +1279,8 @@ struct ContentView: View {
                         .markdownImageProvider(LocalImageProvider(
                             baseURL: currentDocumentDirectory,
                             loadRemoteImages: loadRemoteImages,
-                            mathFontSize: appearance.current.baseFontSize * appearance.fontScale
+                            mathFontSize: appearance.current.baseFontSize * appearance.fontScale,
+                            mathFont: appearance.mathFont
                         ))
                         .padding(.horizontal, appearance.current.articleHorizontalPadding)
                         .padding(.vertical, 28)
@@ -2021,12 +2023,16 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             let markdown = block.markdown(useSmartTypography: smartTypographyEnabled)
+            let mathFontSize = appearance.current.baseFontSize * appearance.fontScale
+            // MarkdownUI loads inline images when its content changes.
+            // Give math rows a new identity when their typesetting changes.
+            let mathStyle = block.hasMath ? "\(appearance.mathFont.rawValue):\(mathFontSize)" : ""
             Markdown(markdown.content)
-                .markdownInlineImageProvider(MathInlineImageProvider(fontSize: appearance.current.baseFontSize * appearance.fontScale))
+                .markdownInlineImageProvider(MathInlineImageProvider(fontSize: mathFontSize, font: appearance.mathFont))
                 .modifier(JustifiedParagraphs(source: appearance.current.justifyParagraphs && !block.isFrontMatter
                     ? markdown.source : nil))
                 .environment(\.readerParagraphFind, justifiedFindHighlight(for: block, at: idx))
-                .id("math-render-\(idx)-\(block.hasMath ? appearance.current.baseFontSize * appearance.fontScale : 0)")
+                .id("math-render-\(idx)-\(mathStyle)")
         }
     }
 
@@ -3324,7 +3330,8 @@ struct LocalImageProvider: ImageProvider {
     /// without the user opting in (privacy + tracking-pixel hygiene, mirrors
     /// Apple Mail's default behavior).
     let loadRemoteImages: Bool
-    var mathFontSize: CGFloat = 17
+    let mathFontSize: CGFloat
+    let mathFont: MathFont
 
     func makeImage(url: URL?) -> some View {
         Group {
@@ -3340,7 +3347,7 @@ struct LocalImageProvider: ImageProvider {
     private func content(for url: URL) -> some View {
         let resolved = resolve(url)
         if resolved.scheme == "mdv-math" {
-            MathImageView(url: resolved, fontSize: mathFontSize)
+            MathImageView(url: resolved, fontSize: mathFontSize, font: mathFont)
         } else if resolved.scheme == "data" {
             dataURIImage(resolved)
         } else if resolved.isFileURL {
