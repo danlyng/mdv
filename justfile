@@ -72,5 +72,5 @@ install: build
     cp -R "{{app}}" "{{installed_app}}"
 
 # Build and open the local app bundle for development.
-dev: build
+dev: (build "debug")
     open "{{app}}"
