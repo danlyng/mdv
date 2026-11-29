@@ -47,6 +47,15 @@ struct MathTests {
         #expect(latin.tiffRepresentation != fira.tiffRepresentation)
         #expect(fira === cachedFira)
     }
+
+    @Test func inlineMathImageRecordsItsDescent() async {
+        let latex = #"x_{i_j}"#
+        let inline = await MathRenderer.shared.image(latex: latex, display: false, fontSize: 24)
+        let display = await MathRenderer.shared.image(latex: latex, display: true, fontSize: 24)
+        #expect(inline.alignmentRect.minY > 2)
+        #expect(abs(inline.alignmentRect.maxY - inline.size.height) < 0.01)
+        #expect(display.alignmentRect.minY == 0)
+    }
 }
 
 struct YAMLFrontMatterTests {

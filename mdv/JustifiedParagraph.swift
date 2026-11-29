@@ -10,8 +10,12 @@ private enum ParagraphFindKey: EnvironmentKey {
     static let defaultValue: ParagraphFindHighlight? = nil
 }
 
-private enum JustifiedParagraphContentKey: EnvironmentKey {
-    static let defaultValue: [JustifiedParagraphContent] = []
+private enum ReaderParagraphContentKey: EnvironmentKey {
+    static let defaultValue: [ReaderParagraphContent] = []
+}
+
+private enum InlineMathProviderKey: EnvironmentKey {
+    static let defaultValue: MathInlineImageProvider? = nil
 }
 
 extension EnvironmentValues {
@@ -25,9 +29,14 @@ extension EnvironmentValues {
         set { self[ParagraphFindKey.self] = newValue }
     }
 
-    fileprivate var readerJustifiedParagraphs: [JustifiedParagraphContent] {
-        get { self[JustifiedParagraphContentKey.self] }
-        set { self[JustifiedParagraphContentKey.self] = newValue }
+    fileprivate var readerParagraphs: [ReaderParagraphContent] {
+        get { self[ReaderParagraphContentKey.self] }
+        set { self[ReaderParagraphContentKey.self] = newValue }
+    }
+
+    var readerInlineMathProvider: MathInlineImageProvider? {
+        get { self[InlineMathProviderKey.self] }
+        set { self[InlineMathProviderKey.self] = newValue }
     }
 }
 
@@ -92,9 +101,10 @@ struct JustifiedParagraphStyle: Equatable {
     }
 }
 
-private struct JustifiedParagraphContent {
+private struct ReaderParagraphContent {
     let markdown: MarkdownContent
     let text: AttributedString
+    let hasInlineMath: Bool
 
     static func parse(_ source: String) -> [Self] {
         guard !Task.isCancelled, let parsed = try? AttributedString(
@@ -107,10 +117,20 @@ private struct JustifiedParagraphContent {
             guard !Task.isCancelled else { return nil }
             guard let paragraph = intent?.components.first, paragraph.kind == .paragraph else { return nil }
             var text = AttributedString(parsed[range])
-            // MarkdownUI supplies the image layout and math attachments.
-            guard !text.characters.isEmpty, !text.runs.contains(where: {
-                $0.imageURL != nil || $0.inlinePresentationIntent?.contains(.inlineHTML) == true
-            }) else { return nil }
+            guard !text.characters.isEmpty else { return nil }
+            var hasInlineMath = false
+            var hasProse = false
+            for run in text.runs {
+                // MarkdownUI supplies other images, including display math.
+                if run.inlinePresentationIntent?.contains(.inlineHTML) == true { return nil }
+                if let url = run.imageURL {
+                    guard MathMarkdown.decode(url)?.display == false else { return nil }
+                    hasInlineMath = true
+                } else if !hasProse {
+                    hasProse = text[run.range].characters.contains { !$0.isWhitespace }
+                }
+            }
+            guard !hasInlineMath || hasProse else { return nil }
             let positions = text.runs.compactMap(\.markdownSourcePosition)
             guard let first = positions.first, let last = positions.last,
                   first.startLine > 0, last.endLine >= first.startLine, last.endLine <= lines.count else { return nil }
@@ -132,22 +152,22 @@ private struct JustifiedParagraphContent {
                     text.removeSubrange(text.startIndex..<end)
                 }
             }
-            return Self(markdown: markdown, text: text)
+            return Self(markdown: markdown, text: text, hasInlineMath: hasInlineMath)
         }
     }
 }
 
-struct JustifiedParagraphs: ViewModifier {
+struct ReaderParagraphs: ViewModifier {
     let source: String?
-    @State private var parsed: (source: String, paragraphs: [JustifiedParagraphContent])?
+    @State private var parsed: (source: String, paragraphs: [ReaderParagraphContent])?
 
     func body(content: Content) -> some View {
         if let source {
             content
-                .environment(\.readerJustifiedParagraphs, parsed?.source == source ? parsed?.paragraphs ?? [] : [])
+                .environment(\.readerParagraphs, parsed?.source == source ? parsed?.paragraphs ?? [] : [])
                 .task(id: source) {
                     guard parsed?.source != source else { return }
-                    let parse = Task.detached { JustifiedParagraphContent.parse(source) }
+                    let parse = Task.detached { ReaderParagraphContent.parse(source) }
                     let paragraphs = await withTaskCancellationHandler {
                         await parse.value
                     } onCancel: {
@@ -162,23 +182,39 @@ struct JustifiedParagraphs: ViewModifier {
     }
 }
 
-struct JustifiedParagraph: View {
+struct ReaderParagraph: View {
     let configuration: BlockConfiguration
-    let style: JustifiedParagraphStyle
+    let justifiedStyle: JustifiedParagraphStyle?
+    let inlineStyle: InlineMathTextStyle
+    let lineSpacingEm: CGFloat
 
-    @Environment(\.readerJustifiedParagraphs) private var paragraphs
+    @Environment(\.readerParagraphs) private var paragraphs
     @Environment(\.readerParagraphColor) private var color
     @Environment(\.readerParagraphFind) private var find
+    @Environment(\.readerInlineMathProvider) private var mathProvider
 
     var body: some View {
         if let paragraph = paragraphs.first(where: { $0.markdown == configuration.content }) {
-            JustifiedText(text: paragraph.text, style: style, color: color, find: find)
-                .alignmentGuide(.firstTextBaseline) { _ in ceil(style.regular.ascender) }
+            if paragraph.hasInlineMath, let mathProvider {
+                InlineMathParagraph(
+                    text: paragraph.text, style: inlineStyle, color: color, provider: mathProvider,
+                    fallback: fallback
+                )
+            } else if !paragraph.hasInlineMath, let justifiedStyle {
+                JustifiedText(text: paragraph.text, style: justifiedStyle, color: color, find: find)
+                    .alignmentGuide(.firstTextBaseline) { _ in ceil(justifiedStyle.regular.ascender) }
+            } else {
+                fallback
+            }
         } else {
-            configuration.label
-                .fixedSize(horizontal: false, vertical: true)
-                .lineSpacing(style.paragraph.lineSpacing)
+            fallback
         }
+    }
+
+    private var fallback: some View {
+        configuration.label
+            .fixedSize(horizontal: false, vertical: true)
+            .relativeLineSpacing(.em(lineSpacingEm))
     }
 }
 

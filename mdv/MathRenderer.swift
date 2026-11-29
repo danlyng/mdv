@@ -39,9 +39,10 @@ actor MathRenderer {
         var math = MathImage(latex: latex, fontSize: fontSize, textColor: .black,
                              labelMode: display ? .display : .text)
         math.font = font
-        let (_, rendered, _) = math.asImage()
+        let (_, rendered, layout) = math.asImage()
         let fallback = latex as NSString
-        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular), .foregroundColor: NSColor.black]
+        let fallbackFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let attributes: [NSAttributedString.Key: Any] = [.font: fallbackFont, .foregroundColor: NSColor.black]
         let size = rendered?.size ?? fallback.size(withAttributes: attributes)
         // Force drawing on this actor, so SwiftUI never typesets or decodes on the main thread.
         let width = max(1, Int(ceil(size.width * 2)))
@@ -64,12 +65,20 @@ actor MathRenderer {
         let image = NSImage(size: size)
         image.addRepresentation(bitmap)
         image.isTemplate = true
+        if !display {
+            // MathImage vertically centers the typeset line in the rounded bitmap.
+            let baseline = layout.map {
+                $0.descent + (size.height - max($0.ascent + $0.descent, fontSize / 2)) / 2
+            } ?? -fallbackFont.descender
+            image.alignmentRect = CGRect(x: 0, y: baseline, width: size.width, height: size.height - baseline)
+            image.accessibilityDescription = latex
+        }
         cache.setObject(image, forKey: key, cost: width * height * 4)
         return image
     }
 }
 
-struct MathInlineImageProvider: InlineImageProvider {
+struct MathInlineImageProvider: InlineImageProvider, Equatable {
     let fontSize: CGFloat
     let font: MathFont
 
@@ -81,6 +90,12 @@ struct MathInlineImageProvider: InlineImageProvider {
             latex: math.latex, display: math.display, fontSize: fontSize, font: font
         )
         return Image(nsImage: image).renderingMode(.template)
+    }
+
+    func inlineText(latex: String) async -> Text {
+        let image = await MathRenderer.shared.image(latex: latex, display: false, fontSize: fontSize, font: font)
+        return Text(Image(nsImage: image).renderingMode(.template))
+            .baselineOffset(-image.alignmentRect.minY)
     }
 }
 

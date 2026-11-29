@@ -2024,13 +2024,15 @@ struct ContentView: View {
         } else {
             let markdown = block.markdown(useSmartTypography: smartTypographyEnabled)
             let mathFontSize = appearance.current.baseFontSize * appearance.fontScale
+            let mathProvider = MathInlineImageProvider(fontSize: mathFontSize, font: appearance.mathFont)
+            let needsParagraphs = !block.isFrontMatter && (appearance.current.justifyParagraphs || block.hasInlineMath)
             // MarkdownUI loads inline images when its content changes.
             // Give math rows a new identity when their typesetting changes.
             let mathStyle = block.hasMath ? "\(appearance.mathFont.rawValue):\(mathFontSize)" : ""
             Markdown(markdown.content)
-                .markdownInlineImageProvider(MathInlineImageProvider(fontSize: mathFontSize, font: appearance.mathFont))
-                .modifier(JustifiedParagraphs(source: appearance.current.justifyParagraphs && !block.isFrontMatter
-                    ? markdown.source : nil))
+                .markdownInlineImageProvider(mathProvider)
+                .modifier(ReaderParagraphs(source: needsParagraphs ? markdown.source : nil))
+                .environment(\.readerInlineMathProvider, block.hasInlineMath ? mathProvider : nil)
                 .environment(\.readerParagraphFind, justifiedFindHighlight(for: block, at: idx))
                 .id("math-render-\(idx)-\(mathStyle)")
         }
@@ -2747,6 +2749,7 @@ fileprivate struct ParsedBlock {
     let raw: String
     let plainMarkdown: MarkdownVariant
     let hasMath: Bool
+    let hasInlineMath: Bool
     let isFrontMatter: Bool
     let smartMarkdown: MarkdownVariant?
 
@@ -2755,6 +2758,7 @@ fileprivate struct ParsedBlock {
         self.isFrontMatter = frontMatter != nil
         let prepared = frontMatter?.markdownCodeBlock ?? MathMarkdown.replacingMath(in: raw)
         self.hasMath = frontMatter == nil && prepared != raw
+        self.hasInlineMath = hasMath && prepared.contains("mdv-math://inline/")
         self.plainMarkdown = (prepared, MarkdownContent(prepared))
         let smartened = smartenMarkdown(prepared)
         self.smartMarkdown = smartened == prepared ? nil : (smartened, MarkdownContent(smartened))

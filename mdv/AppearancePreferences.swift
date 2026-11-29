@@ -619,6 +619,7 @@ extension ReaderStyle {
         let headWeight = self.headingFontWeight
         let strongWeight = self.strongFontWeight
         let justifiedStyle = justifyParagraphs ? JustifiedParagraphStyle(reader: self, size: bodySize) : nil
+        let inlineMathStyle = InlineMathTextStyle(reader: self, size: bodySize)
 
         return Theme()
             .text {
@@ -711,15 +712,10 @@ extension ReaderStyle {
                     }
             }
             .paragraph { configuration in
-                Group {
-                    if let justifiedStyle {
-                        JustifiedParagraph(configuration: configuration, style: justifiedStyle)
-                    } else {
-                        configuration.label
-                            .fixedSize(horizontal: false, vertical: true)
-                            .relativeLineSpacing(.em(lineEm))
-                    }
-                }
+                ReaderParagraph(
+                    configuration: configuration, justifiedStyle: justifiedStyle,
+                    inlineStyle: inlineMathStyle, lineSpacingEm: lineEm
+                )
                 .markdownMargin(top: 0, bottom: pBottom)
             }
             .blockquote { configuration in
