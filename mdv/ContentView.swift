@@ -2017,6 +2017,7 @@ struct ContentView: View {
             // The mismatch only surfaces while find is active in matched
             // blocks; everything else still gets smart typography.
             Text(highlightedAttributedString(for: block.raw, idx: idx))
+                .font(appearance.fontChoice.previewFont(size: appearance.current.baseFontSize * appearance.fontScale))
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             let markdown = block.markdown(useSmartTypography: smartTypographyEnabled)

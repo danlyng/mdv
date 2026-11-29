@@ -68,7 +68,7 @@ struct ReaderStyle: Identifiable, Hashable {
     }
 }
 
-enum ReaderFontChoice: String, CaseIterable, Identifiable {
+enum ReaderFontPreset: String, CaseIterable, Identifiable {
     case system
     case serif
     case rounded
@@ -105,36 +105,63 @@ enum ReaderFontChoice: String, CaseIterable, Identifiable {
         case .openDyslexic: return .custom(FontRegistration.dyslexiaBodyFamily)
         }
     }
+}
+
+enum ReaderFontChoice: Hashable {
+    case preset(ReaderFontPreset)
+    case installed(InstalledReaderFont)
+
+    private static let installedPrefix = "installed:"
+
+    init?(storedValue: String) {
+        if let preset = ReaderFontPreset(rawValue: storedValue) {
+            self = .preset(preset)
+        } else if storedValue.hasPrefix(Self.installedPrefix) {
+            let name = String(storedValue.dropFirst(Self.installedPrefix.count))
+            guard !name.isEmpty else { return nil }
+            let displayName = NSFont(name: name, size: NSFont.systemFontSize)?.displayName ?? name
+            self = .installed(InstalledReaderFont(postScriptName: name, displayName: displayName))
+        } else {
+            return nil
+        }
+    }
+
+    var storedValue: String {
+        switch self {
+        case .preset(let preset): return preset.rawValue
+        case .installed(let font): return Self.installedPrefix + font.postScriptName
+        }
+    }
+
+    var markdownFamily: FontProperties.Family {
+        switch self {
+        case .preset(let preset): return preset.markdownFamily
+        case .installed(let font): return .custom(font.postScriptName)
+        }
+    }
 
     var codeFontName: String? {
-        self == .atkinson ? FontRegistration.legibleMonoFontName : nil
+        self == .preset(.atkinson) ? FontRegistration.legibleMonoFontName : nil
     }
 
     var headingWeight: Font.Weight {
-        self == .openDyslexic ? .regular : .semibold
+        self == .preset(.openDyslexic) ? .regular : .semibold
     }
 
     var strongWeight: Font.Weight {
-        self == .openDyslexic ? .bold : .semibold
+        self == .preset(.openDyslexic) ? .bold : .semibold
     }
 
     func previewFont(size: CGFloat) -> Font {
-        switch self {
-        case .system: return .system(size: size)
-        case .serif: return .system(size: size, design: .serif)
-        case .rounded: return .system(size: size, design: .rounded)
-        case .monospaced: return .system(size: size, design: .monospaced)
-        case .atkinson: return .custom(FontRegistration.legibleBodyFontName, size: size)
-        case .alegreya: return .custom("Alegreya", size: size)
-        case .besley: return .custom("Besley", size: size)
-        case .openDyslexic: return .custom(FontRegistration.dyslexiaBodyFamily, size: size)
+        switch markdownFamily {
+        case .system(let design): return .system(size: size, design: design)
+        case .custom(let name): return .custom(name, size: size)
         }
     }
 }
 
-/// Persistent reader appearance. The user chooses only the document font,
-/// font size, and background; the rendering palette is derived from those
-/// inputs so there is no preset-theme state to coordinate across views.
+/// Persistent reader appearance. The rendering palette is derived from the
+/// selected background.
 @MainActor
 final class AppearancePreferences: ObservableObject {
     static let fontScaleStep = 0.10
@@ -148,7 +175,7 @@ final class AppearancePreferences: ObservableObject {
     private static let backgroundKey = "mdv_reader_background"
     private static let fontScaleKey = "mdv_font_scale"
 
-    private static let defaultFont: ReaderFontChoice = .system
+    private static let defaultFont: ReaderFontChoice = .preset(.system)
     private static let defaultFontSize = 16.0
     private static let defaultColumnWidth = 860.0
     private static let defaultBackgroundHex = "#FFFFFF"
@@ -160,7 +187,7 @@ final class AppearancePreferences: ObservableObject {
     @Published var fontChoice: ReaderFontChoice {
         didSet {
             guard fontChoice != oldValue else { return }
-            defaults.set(fontChoice.rawValue, forKey: Self.fontKey)
+            defaults.set(fontChoice.storedValue, forKey: Self.fontKey)
             rebuildStyle()
         }
     }
@@ -216,7 +243,7 @@ final class AppearancePreferences: ObservableObject {
         self.defaults = defaults
 
         let font = defaults.string(forKey: Self.fontKey)
-            .flatMap(ReaderFontChoice.init(rawValue:)) ?? Self.defaultFont
+            .flatMap(ReaderFontChoice.init(storedValue:)) ?? Self.defaultFont
         let savedSize = defaults.object(forKey: Self.fontSizeKey) as? Double
         let fontSize = min(max(savedSize ?? Self.defaultFontSize, 12), 28)
         let savedColumnWidth = defaults.object(forKey: Self.columnWidthKey) as? Double
@@ -305,7 +332,7 @@ final class AppearancePreferences: ObservableObject {
         let border = background.mixed(with: foreground, amount: isDark ? 0.20 : 0.14)
 
         return ReaderStyle(
-            id: "\(fontChoice.rawValue)|\(Int((baseFontSize * 10).rounded()))|\(Int(columnWidth))|\(justifyParagraphs)|\(backgroundHex)",
+            id: "\(fontChoice.storedValue)|\(Int((baseFontSize * 10).rounded()))|\(Int(columnWidth))|\(justifyParagraphs)|\(backgroundHex)",
             isDark: isDark,
             background: Color(background),
             secondaryBackground: Color(secondarySurface),
@@ -362,13 +389,27 @@ final class AppearancePreferences: ObservableObject {
 
 struct ReaderPreferencesView: View {
     @EnvironmentObject private var appearance: AppearancePreferences
+    @State private var showingInstalledFonts = false
+
+    private var installedFont: InstalledReaderFont? {
+        if case .installed(let font) = appearance.fontChoice { return font }
+        return nil
+    }
 
     var body: some View {
         Form {
             Section("Reading") {
-                Picker("Font", selection: $appearance.fontChoice) {
-                    ForEach(ReaderFontChoice.allCases) { choice in
-                        Text(choice.displayName).tag(choice)
+                HStack {
+                    Picker("Text font", selection: $appearance.fontChoice) {
+                        ForEach(ReaderFontPreset.allCases) { preset in
+                            Text(preset.displayName).tag(ReaderFontChoice.preset(preset))
+                        }
+                        if let installedFont {
+                            Text(installedFont.displayName).tag(ReaderFontChoice.installed(installedFont))
+                        }
+                    }
+                    Button("Browse Fonts…") {
+                        showingInstalledFonts = true
                     }
                 }
 
@@ -421,6 +462,11 @@ struct ReaderPreferencesView: View {
         .formStyle(.grouped)
         .padding(16)
         .frame(width: 440)
+        .sheet(isPresented: $showingInstalledFonts) {
+            InstalledFontPicker { font in
+                appearance.fontChoice = .installed(font)
+            }
+        }
     }
 }
 
